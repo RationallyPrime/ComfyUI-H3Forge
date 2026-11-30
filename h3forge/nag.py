@@ -27,7 +27,8 @@ PROMPT_WINDOW_KEY = "h3forge_prompt_window"
 
 @dataclass
 class NAGConfig:
-    negative_context: torch.Tensor
+    # None: the settings are in place and a caller supplies the negatives (nodes.nag_with_negatives).
+    negative_context: torch.Tensor | None
     mode: str = "lite"
     scale: float = 3.0
     tau: float = 2.5
@@ -74,7 +75,9 @@ class NAGConfig:
             raise ValueError(f"nag_scale must be >= 1, got {self.scale}")
         if self.tau < 1.0:
             raise ValueError(f"nag_tau must be >= 1, got {self.tau}")
-        for context in (self.negative_context, *(s for s in self.segments if s is not None)):
+        for context in (self.negative_context, *self.segments):
+            if context is None:
+                continue
             if context.ndim != 3 or context.shape[0] != 1:
                 raise ValueError(
                     f"negative conditioning must be a [1, tokens, channels] context, "
@@ -115,6 +118,7 @@ def text_segment(layout) -> tuple[int, int]:
 def nag_scheduled(state, options=None):
     cfg = state.nag
     return (cfg is not None and cfg.scale > 1 and cfg.alpha > 0
+            and (cfg.negative_context is not None or any(s is not None for s in cfg.segments))
             and (cfg.video_strength != 0 or cfg.audio_strength != 0)
             and (state.current_sigma is None or state.current_sigma >= cfg.sigma_end)
             and in_sigma_window(cfg.window, state.current_sigma)

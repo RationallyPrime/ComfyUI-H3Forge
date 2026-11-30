@@ -480,10 +480,48 @@ def test_nag_takes_one_negative_per_prompt_segment(monkeypatch):
     assert config.segments[0] is a and config.segments[1] is None and config.segments[2] is c
     # Nothing to guide with: no negative at all, or every segment switched off.
     assert patch((0, 1, 2)) is model
-    assert nodes.H3ForgeNAG().patch(model, None, *knobs)[0] is model
 
     later = nodes.nag_from_segment(patch(()), 2)
     assert later.model_options["transformer_options"][nodes.NAG_KEY].first_segment == 2
     assert nodes.nag_from_segment(model, 2) is model
     plain = nodes.H3ForgeNAG().patch(model, [[a, {}]], *knobs)[0]
     assert nodes.nag_from_segment(plain, 2) is plain
+
+
+def test_a_sampling_node_can_supply_the_negatives_to_the_nag_settings(monkeypatch):
+    nodes = _import_nodes(monkeypatch)
+
+    class MiniMaxH3Model:
+        def __init__(self):
+            self.blocks = [object()] * 4
+
+    model = FakePatcher()
+    model.model = SimpleNamespace(diffusion_model=MiniMaxH3Model())
+    a, b, wired = (torch.full((1, 5, 8), float(n)) for n in range(3))
+
+    # No negative connected: the node holds its settings and guides nothing by itself.
+    (settings,) = nodes.H3ForgeNAG().patch(model, nag_scale=4.5)
+    held = nodes.nag_settings(settings)
+    assert held.negative_context is None and held.scale == 4.5
+    state = SimpleNamespace(nag=held, current_sigma=1.0)
+    assert not nodes.nag_scheduled(state)
+
+    both = nodes.nag_settings(nodes.nag_with_negatives(settings, [a, None, b]))
+    assert both.scale == 4.5 and both.negative_context is a
+    assert both.segments[0] is a and both.segments[1] is None and both.segments[2] is b
+    assert nodes.nag_scheduled(SimpleNamespace(nag=both, current_sigma=1.0))
+    # The settings node itself is untouched, so the next take starts clean.
+    assert nodes.nag_settings(settings).negative_context is None
+
+    one = nodes.nag_settings(nodes.nag_with_negatives(settings, [b]))
+    assert one.negative_context is b and one.segments == ()
+    none = nodes.nag_settings(nodes.nag_with_negatives(settings, [None]))
+    assert none.negative_context is None
+
+    # A negative wired into the node covers the segments the caller leaves empty.
+    (with_own,) = nodes.H3ForgeNAG().patch(model, [[wired, {}]])
+    mixed = nodes.nag_settings(nodes.nag_with_negatives(with_own, [a, None]))
+    assert mixed.segments[0] is a and mixed.segments[1] is wired
+
+    with pytest.raises(ValueError, match="no H3 Forge NAG node"):
+        nodes.nag_with_negatives(model, [a])

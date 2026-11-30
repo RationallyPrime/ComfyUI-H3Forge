@@ -211,7 +211,6 @@ class H3ForgeNAG:
     def INPUT_TYPES(cls):
         return {"required": {
             "model": ("MODEL",),
-            "negative": ("CONDITIONING",),
             "mode": (list(NAG_MODES), {"default": "lite"}),
             "nag_scale": ("FLOAT", {"default": 3.0, "min": 1.0, "max": 20.0, "step": 0.1}),
             "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.1,
@@ -222,7 +221,12 @@ class H3ForgeNAG:
             "last_block": ("INT", {"default": 28, "min": 0, "max": 49}),
             "video_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
             "audio_strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 2.0, "step": 0.05}),
-        }, "optional": _legacy_strict_and_schedule()}
+        }, "optional": {
+            **_legacy_strict_and_schedule(),
+            # A socket, after the widgets so saved positional widget values keep their places.
+            "negative": ("CONDITIONING", {"tooltip": (
+                "The negative prompt. Leave it unconnected when the sampling node supplies the negatives "
+                "itself (the MMH3 cockpit does, one per shot): this node then only holds the settings.")})}}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
@@ -232,26 +236,28 @@ class H3ForgeNAG:
         "Experimental negative-prompt guidance on target H3 video and audio at CFG 1. Lite guides "
         "the text contribution. Faithful selective evaluates a second packed attention on selected "
         "blocks. Both apply one L1 cap per target token across all heads. A pipe-prompt negative guides "
-        "each context window with its own segment."
+        "each context window with its own segment. Without a negative the node holds the settings for "
+        "a sampling node that supplies its own."
     )
 
-    def patch(self, model, negative, mode, nag_scale, nag_tau, nag_alpha, nag_sigma_end,
-              first_block, last_block, video_strength, audio_strength, strict=None, start_percent=0.0, end_percent=1.0):
+    def patch(self, model, negative=None, mode="lite", nag_scale=3.0, nag_tau=2.5, nag_alpha=0.15,
+              nag_sigma_end=0.70, first_block=8, last_block=28, video_strength=1.0, audio_strength=0.5,
+              strict=None, start_percent=0.0, end_percent=1.0):
         diffusion = _require_h3(model)
-        if negative is None:
-            return (model,)  # a prompt node with no negative text
-        if len(negative) != 1:
-            raise ValueError(f"{LOG} NAG expects exactly one negative conditioning entry, got {len(negative)}")
-        # A pipe-prompt negative guides each window with its own segment; h3forge_nag_off names segments
-        # that have none.
-        context, meta = negative[0][0], negative[0][1]
-        off = set(meta.get("h3forge_nag_off", ()))
-        segments = tuple(None if i in off else s
-                         for i, s in enumerate(meta.get("h3forge_prompt_segments", ())))
-        if segments and all(s is None for s in segments):
-            return (model,)
-        if len(segments) == 1:
-            segments = ()
+        context, segments = None, ()
+        if negative is not None:
+            if len(negative) != 1:
+                raise ValueError(f"{LOG} NAG expects exactly one negative conditioning entry, got {len(negative)}")
+            # A pipe-prompt negative guides each window with its own segment; h3forge_nag_off names
+            # segments that have none.
+            context, meta = negative[0][0], negative[0][1]
+            off = set(meta.get("h3forge_nag_off", ()))
+            segments = tuple(None if i in off else s
+                             for i, s in enumerate(meta.get("h3forge_prompt_segments", ())))
+            if segments and all(s is None for s in segments):
+                return (model,)
+            if len(segments) == 1:
+                segments = ()
         try:
             config = NAGConfig(
                 negative_context=context, segments=segments, mode=mode, scale=nag_scale, tau=nag_tau,
@@ -268,6 +274,36 @@ class H3ForgeNAG:
         patched, opts = _acquire_runtime(model, diffusion)
         opts[NAG_KEY] = config
         return (patched,)
+
+
+def nag_settings(model):
+    """The NAG settings on this model's line, or None when no H3 Forge NAG node is on it."""
+    return model.model_options.get("transformer_options", {}).get(NAG_KEY)
+
+
+def nag_with_negatives(model, negatives):
+    """The model with its NAG node guided by ``negatives``: one ``[1, tokens, channels]`` context per
+    prompt segment of the sampling that follows, in order, or None where a segment has none.
+
+    For a sampling node that pairs each positive with its own negative: the NAG node on the model
+    line holds the settings and this supplies the text. A segment without a negative falls back to
+    the negative wired into the NAG node, if it has a plain one. Raises ValueError when the model
+    carries no NAG settings.
+    """
+    config = nag_settings(model)
+    if config is None:
+        raise ValueError(f"{LOG} no H3 Forge NAG node is on this model's line (or its scale is 1)")
+    own = None if config.segments else config.negative_context
+    negatives = tuple(own if negative is None else negative for negative in negatives)
+    if not negatives:
+        raise ValueError(f"{LOG} nag_with_negatives needs one entry per prompt segment")
+    patched, opts = _acquire_runtime(model, _require_h3(model))
+    try:
+        opts[NAG_KEY] = replace(config, negative_context=next((n for n in negatives if n is not None), None),
+                                segments=negatives if len(negatives) > 1 else (), first_segment=None)
+    except ValueError as exc:
+        raise ValueError(f"{LOG} {exc}") from exc
+    return patched
 
 
 def nag_from_segment(model, first):

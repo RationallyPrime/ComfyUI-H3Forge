@@ -200,13 +200,13 @@ def test_legacy_strict_slot_is_hidden_and_optional(monkeypatch, node_name, sched
     node = getattr(nodes, node_name)()
     inputs = node.INPUT_TYPES()
     assert "strict" not in inputs["required"]
-    assert list(inputs["optional"]) == ["strict", "start_percent", "end_percent"]
+    assert list(inputs["optional"])[:3] == ["strict", "start_percent", "end_percent"]
     assert inputs["optional"]["strict"][1]["hidden"]
     model = FakePatcher()
     model.model = SimpleNamespace(diffusion_model=type("MiniMaxH3Model", (), {"blocks": []})())
     model.get_model_object = lambda name: SimpleNamespace(percent_to_sigma=lambda p: 1-p)
     args = {name: spec[1]["default"] for name, spec in inputs["required"].items() if len(spec) > 1}
-    if "negative" in inputs["required"]:
+    if "negative" in inputs.get("optional", {}):
         args["negative"] = [[torch.ones(1, 3, 16), {}]]
     for legacy in ({}, {"strict": False}, {"strict": True}):
         patched, = node.patch(model, **args, **legacy, start_percent=.25, end_percent=.75)
