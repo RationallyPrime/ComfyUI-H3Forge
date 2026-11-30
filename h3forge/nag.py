@@ -185,7 +185,7 @@ def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, hea
     captured = []
 
     def capture(func, q, k, v, native_heads, *args, **kwargs):
-        if native_heads != heads or k.shape[-1] != head_dim:
+        if k.shape[-1] != head_dim:
             raise RuntimeError("negative attention shape differs from the native positive stream")
         captured.append((k, v))
         # Native Attention owns Q/K norm, partial rotary layout, and quantized
@@ -195,10 +195,32 @@ def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, hea
 
     with persistent_allocations():
         block.attn(hidden, rope_freqs=rope, transformer_options={"optimized_attention_override": capture})
-    if len(captured) != 1:
-        raise RuntimeError("native H3 attention did not expose exactly one negative K/V pair")
-    runtime.kv_cache[entry] = captured[0]
-    return captured[0]
+        # A forward that attends in head groups hands the heads over in order.
+        pair = captured[0] if len(captured) == 1 else tuple(torch.cat(part, dim=1) for part in zip(*captured))
+    if not captured or pair[0].shape[1] != heads:
+        raise RuntimeError("negative attention shape differs from the native positive stream")
+    runtime.kv_cache[entry] = pair
+    return pair
+
+
+def head_group(state, heads: int) -> tuple[int, int]:
+    """``(first head, all heads)`` for an attention call that carries ``heads`` heads.
+
+    KJNodes' low-memory H3 attention (``attention_head_chunks`` above 1) calls the kernel once per
+    group of heads, in order, with nothing in the call to say which group it is. The block's own
+    head count tells a group from a whole call, and the groups are counted as they arrive; the
+    count starts again at every block.
+    """
+    attn = getattr(state.blocks[state.block_index], "attn", None) if state.blocks is not None else None
+    total = int(getattr(attn, "heads", heads))
+    if heads >= total:
+        state.nag_head_offset = 0
+        return 0, heads
+    first = state.nag_head_offset
+    if first + heads > total:
+        first = 0
+    state.nag_head_offset = (first + heads) % total
+    return first, total
 
 
 def apply_nag(state, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor, *,
@@ -220,8 +242,13 @@ def apply_nag(state, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: tor
     if t1 <= t0:
         return out
     heads, head_dim = int(q.shape[1]), int(q.shape[-1])
-    k_neg, v_neg = negative_text_kv(state, cfg, state.block_index, heads=heads, head_dim=head_dim,
+    # With attention in head groups this call holds some of the heads: guide them with the same
+    # heads of the negative. The L1 cap then spans the group's heads, not all of them.
+    first, total = head_group(state, heads)
+    k_neg, v_neg = negative_text_kv(state, cfg, state.block_index, heads=total, head_dim=head_dim,
                                     device=q.device, dtype=q.dtype, options=transformer_options)
+    if total != heads:
+        k_neg, v_neg = k_neg[:, first:first + heads], v_neg[:, first:first + heads]
     positive = out if skip_output_reshape else out.reshape(1, q.shape[2], heads, head_dim).transpose(1, 2)
     negative = None
     if cfg.mode == "faithful_selective":

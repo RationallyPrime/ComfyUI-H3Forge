@@ -344,6 +344,7 @@ class _BlockStamp:
         def original(block_args):
             self.state.block_index = self.index
             self.state.block_args = block_args
+            self.state.nag_head_offset = 0
             opts = block_args["transformer_options"]
             opts[STAMP] = self.index
             try:

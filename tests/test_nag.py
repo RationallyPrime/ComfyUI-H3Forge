@@ -299,3 +299,36 @@ def test_a_caller_can_start_part_way_into_the_segments():
     assert torch.equal(run(1, None), by_segment[1])
     with pytest.raises(ValueError, match="starts at segment 3"):
         run(2, (0, 2))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mode", ["lite", "faithful_selective"])
+def test_attention_in_head_groups_guides_each_group_with_its_own_heads(mode):
+    """KJNodes' attention_head_chunks calls the kernel once per group of heads, in order."""
+    # A cap this loose never engages, so guiding head by head must equal guiding all heads at once.
+    whole_state = _make_state(mode=mode, tau=1e6)
+    q, k, v = _qkv(whole_state.layout)
+    out = torch.randn_like(q)
+    whole = apply_nag(whole_state, q, k, v, out, skip_output_reshape=True, packed_attention=_reference_attention)
+
+    state = _make_state(mode=mode, tau=1e6)
+    for _ in range(2):  # the count of heads starts again for the next call of the block
+        groups = [apply_nag(state, q[:, h:h + 1], k[:, h:h + 1], v[:, h:h + 1], out[:, h:h + 1],
+                            skip_output_reshape=True, packed_attention=_reference_attention) for h in range(HEADS)]
+        torch.testing.assert_close(torch.cat(groups, dim=1), whole)
+    # The negative is projected once for the block, not once per group.
+    assert state.blocks[5].attn.qkv_proj.calls == 1
+    assert not torch.allclose(groups[0], groups[1])
+
+
+@torch.no_grad()
+def test_head_groups_start_again_at_each_block():
+    state = _make_state(tau=1e6)
+    q, k, v = _qkv(state.layout)
+    out = torch.zeros_like(q)
+    first = apply_nag(state, q[:, :1], k[:, :1], v[:, :1], out[:, :1], skip_output_reshape=True)
+    # The block stamp resets the count when a block begins, even after an interrupted one.
+    state.nag_head_offset = 0
+    again = apply_nag(state, q[:, :1], k[:, :1], v[:, :1], out[:, :1], skip_output_reshape=True)
+    torch.testing.assert_close(again, first)
+    assert state.nag_head_offset == 1

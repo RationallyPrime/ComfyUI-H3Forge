@@ -190,6 +190,8 @@ Both modes apply one L1 multiplier per token before output projection, following
 
 For a long take, wire a pipe prompt as the negative (one segment per positive segment) and each context window is guided by its own segment. The conditioning key `h3forge_nag_off` names segment indices (from 0) that run without guidance. `nodes.nag_from_segment(model, first)` lets a caller that samples part of a longer prompt list start at a later segment. The `negative` input is optional: unconnected, the node holds the settings and a sampling node supplies the negatives with `nodes.nag_with_negatives(model, negatives)`, one context per prompt segment (the MMH3 cockpit does this, pairing each shot's negative with its positive). A negative with a different segment count from the positive stops the run with an error.
 
+NAG works with KJNodes' `attention_head_chunks` above 1, where attention arrives in groups of heads: each group is guided with the same heads of the negative, and the L1 cap then spans that group's heads instead of all of them, so a capped token can differ slightly from an unchunked run.
+
 Knobs: start at `nag_scale 3.0` (not Wan's 11 — H3 is distilled, single-stream, and jointly generates speech and imagery, so aggressive attention extrapolation has more opportunities to damage identity, voice, or sync). Find stable `nag_tau`/`nag_alpha`, then leave them fixed and tune only the scale. `nag_sigma_end` stops NAG once sigma falls below it, saving compute in the late schedule. `first_block`/`last_block` select the DiT blocks; `video_strength`/`audio_strength` scale the injected delta per modality.
 
 The node composes with Forge Flex, native ComfyUI Sol and the standalone Forge FETA node. Generic ComfyUI-NAG has a separate implementation.

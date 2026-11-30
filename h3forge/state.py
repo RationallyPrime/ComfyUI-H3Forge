@@ -88,6 +88,7 @@ class RuntimeState:
     bypass_guidance: bool = False
     nag: Any = None
     nag_runtime: Any = None
+    nag_head_offset: int = 0  # heads already guided in this block, when attention arrives in head groups
     feta_sample_cache: tuple | None = None
     diffusion: Any = None
     blocks: Any = None
@@ -140,6 +141,7 @@ class RuntimeState:
         # run whose forwards never resolve (e.g. an aborted sample).
         self.nag = None
         self.nag_runtime = None
+        self.nag_head_offset = 0
         self.feta_sample_cache = None
         if self.default_policy is not None:
             self.policy = self.default_policy
