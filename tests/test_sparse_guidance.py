@@ -63,8 +63,9 @@ def test_flex_features_compose_and_keep_nonvideo_rows(monkeypatch, mode, flat):
     for flags in ((True, False), (False, True), (True, True)):
         assert torch.equal(base[:, :, :start], results[flags][:, :, :start])
         assert not torch.equal(base[:, :, start:], results[flags][:, :, start:])
-    gain = att.feta_gain(state, q, k).to(q.dtype)
-    assert torch.equal(results[True, True][:, :, start:], results[True, False][:, :, start:] * gain)
+    gain = att.feta_raw_gain(state, q, k).clamp(1, state.policy.feta_max_gain)
+    expected = (results[True, False][:, :, start:].float() * gain).to(q.dtype)
+    assert torch.equal(results[True, True][:, :, start:], expected)
 
 
 @pytest.mark.parametrize("disabled", ["zero", "outside", "unconditional"])
@@ -98,16 +99,39 @@ def test_feta_estimator_against_same_site_reference(frames, monkeypatch):
         return einsum(eq, queries, keys)
     einsum = torch.einsum
     monkeypatch.setattr(torch, "einsum", check_size)
-    got = att.feta_gain(state, q, k)
+    got = att.feta_raw_gain(state, q, k)
     start = target_segments(state.layout).video_start
     qv, kv = (x[:, :, start:].reshape(1, 2, frames, 4, 8).transpose(2, 3) for x in (q, k))
     prob = (qv @ kv.transpose(-2, -1) / 8**.5).softmax(-1)
     query_rows = torch.linspace(0, frames-1, min(frames, 32)).round().long()
     expected = (1-prob.diagonal(dim1=-2, dim2=-1)[..., query_rows]).mean() * (frames+4)/(frames-1)
-    torch.testing.assert_close(got, expected.clamp(1, 1.3))
+    torch.testing.assert_close(got, expected)
     q[:, :, :start] = float("nan")
     k[:, :, :start] = float("nan")
-    torch.testing.assert_close(att.feta_gain(state, q, k), got)
+    torch.testing.assert_close(att.feta_raw_gain(state, q, k), got)
+
+
+@pytest.mark.parametrize("frames", [12, 32, 67])
+def test_automatic_feta_uses_the_current_window_length(frames):
+    policy = AttentionPolicy(feta_enabled=True)
+    samples = torch.zeros(1, 1, frames, 1, 8)  # Uniform attention across key frames.
+    auto = att.sampled_feta_raw_gain(policy, samples, samples)
+    torch.testing.assert_close(auto, torch.tensor(1.25))
+    policy.feta_strength = 2
+    fixed = att.sampled_feta_raw_gain(policy, samples, samples)
+    torch.testing.assert_close(fixed, torch.tensor(1 + 2/frames))
+
+
+def test_automatic_feta_preserves_video_when_attention_stays_in_frame():
+    s = state_for()
+    s.policy.feta_strength = -1
+    samples = (torch.eye(8) * 20).reshape(1, 1, 8, 1, 8)
+    raw = att.sampled_feta_raw_gain(s.policy, samples, samples)
+    assert raw < 1
+    rows = torch.randn(8, 4, dtype=torch.bfloat16)
+    original = rows.clone()
+    s.apply_feta_gain(rows, raw)
+    assert torch.equal(rows, original)
 
 
 def test_equal_length_negative_reuses_blockmask(monkeypatch):
@@ -129,19 +153,22 @@ def test_window_uses_model_schedule_and_validates_order():
         sigma_window(model, .7, .1)
 
 
-def test_run_reports_rounded_feta_gains_and_releases_them(monkeypatch, capsys):
+def test_run_reports_raw_and_applied_feta_gains_and_releases_them(monkeypatch, capsys):
     nodes = _import_nodes(monkeypatch)
     s = state_for()
+    s.policy.feta_max_gain = 1.125
     sample = nodes._run_wrapper(s)
     def render(*raw):
         s.sparse_calls = len(raw) or 1
         for value in raw:
-            rows = torch.ones(2, 3, dtype=torch.bfloat16)
+            rows = torch.tensor([1., 1.875, 2.], dtype=torch.bfloat16)
+            expected = (rows.float() * min(max(1, value), s.policy.feta_max_gain)).to(rows.dtype)
             s.apply_feta_gain(rows, torch.tensor(value))
-            assert torch.all(rows == torch.tensor(value, dtype=rows.dtype))
-    sample(render, 1., 1.001, 1.125)  # 1.001 rounds down to exactly 1 in BF16.
+            assert torch.equal(rows, expected)
+    sample(render, .75, 1.003, 1.25)
     log = capsys.readouterr().out
-    assert "feta=3" in log and "feta_gain_mean=1.041667 feta_gain_max=1.125000 feta_gain_gt1=1/3" in log
+    assert "feta=3" in log and "feta_gain_mean=1.042667 feta_gain_max=1.125000 feta_gain_gt1=2/3" in log
+    assert "feta_raw_mean=1.001000 feta_raw_min=0.750000 feta_raw_max=1.250000" in log
     assert not s.feta_gain_totals
     sample(render)
     log = capsys.readouterr().out
@@ -152,6 +179,19 @@ def test_run_reports_rounded_feta_gains_and_releases_them(monkeypatch, capsys):
     with pytest.raises(ValueError, match="sampling interrupted"):
         sample(aborted)
     assert not s.feta_gain_totals and "feta_gain_" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA BF16 arithmetic"))])
+def test_feta_rounds_the_product_once(device):
+    s = state_for()
+    raw = torch.tensor(1.003, device=device)
+    rows = torch.tensor([1., 1.875, 2.], dtype=torch.bfloat16, device=device)
+    assert raw.to(rows.dtype).item() == 1
+    expected = (rows.float() * raw).to(rows.dtype)
+    assert not torch.equal(rows, expected)
+    s.apply_feta_gain(rows, raw)
+    assert torch.equal(rows, expected)
 
 
 @pytest.mark.parametrize("node_name, schedule_attr", [("H3ForgeAttention", "feta_window"), ("H3ForgeNAG", "window")])

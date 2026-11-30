@@ -143,7 +143,10 @@ class H3ForgeAttention:
             "first_dense_layers": ("INT", {"default": 2, "min": 0, "max": 50}),
             "first_dense_fraction": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01}),
             "feta_enabled": ("BOOLEAN", {"default": False}),
-            "feta_strength": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 16.0, "step": 0.05}),
+            "feta_strength": ("FLOAT", {"default": AttentionPolicy.feta_strength, "min": -1.0, "max": 16.0,
+                                        "step": 0.05, "tooltip": "Negative selects automatic H3 weighting for the "
+                                        "current latent frame count. Zero disables FETA. Positive values set a fixed "
+                                        "Enhance-A-Video weight."}),
             "feta_max_gain": ("FLOAT", {"default": 1.15, "min": 1.0, "max": 2.0, "step": 0.01}),
             "feta_first_layer": ("INT", {"default": 6, "min": 0, "max": 49}),
             "feta_last_layer": ("INT", {"default": 42, "min": 0, "max": 49}),
@@ -198,7 +201,7 @@ class H3ForgeFETA:
                 "transformer_options", {}):
             return (model,)
         patched, opts = _acquire_runtime(model, diffusion)
-        opts[FETA_KEY] = dict(feta_enabled=feta_weight > 0, feta_strength=feta_weight, feta_max_gain=feta_max_gain,
+        opts[FETA_KEY] = dict(feta_enabled=feta_weight != 0, feta_strength=feta_weight, feta_max_gain=feta_max_gain,
                               feta_first_layer=feta_first_layer, feta_last_layer=feta_last_layer, feta_window=window)
         return (patched,)
 

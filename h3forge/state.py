@@ -58,7 +58,7 @@ class AttentionPolicy:
     first_dense_layers: int = 2
     first_dense_fraction: float = 0.15
     feta_enabled: bool = False
-    feta_strength: float = 2.0
+    feta_strength: float = -1.0  # Automatic H3 weight, resolved from the active layout.
     feta_max_gain: float = 1.15
     feta_first_layer: int = 6
     feta_last_layer: int = 42
@@ -106,21 +106,26 @@ class RuntimeState:
     def note_decline(self, reason: str) -> None:
         self.declines[reason] = self.declines.get(reason, 0) + 1
 
-    def apply_feta_gain(self, video_rows, gain):
-        applied = gain.to(video_rows.dtype)
-        video_rows.mul_(applied)
+    def apply_feta_gain(self, video_rows, raw_gain):
+        applied = raw_gain.clamp(1.0, self.policy.feta_max_gain)
+        # The FP32 operand keeps multiplication in FP32. Only its result rounds
+        # to the video dtype, with no persistent FP32 copy of the video rows.
+        video_rows.mul_(applied.reshape(1))
         self.feta_calls += 1
         if not self.in_run:
             return
         totals = self.feta_gain_totals.get(applied.device)
         if totals is None:
-            # Sum, maximum, and count above one survive the block recorder.
             with persistent_allocations():
-                totals = torch.zeros(3, device=applied.device, dtype=torch.float32)
+                totals = torch.zeros(6, device=applied.device, dtype=torch.float32)
+                totals[4].fill_(float("inf"))
             self.feta_gain_totals[applied.device] = totals
         totals[0].add_(applied)
         torch.maximum(totals[1], applied, out=totals[1])
         totals[2].add_(applied > 1)
+        totals[3].add_(raw_gain)
+        torch.minimum(totals[4], raw_gain, out=totals[4])
+        torch.maximum(totals[5], raw_gain, out=totals[5])
 
     def begin_run(self) -> None:
         self.in_run = True
@@ -157,13 +162,16 @@ class RuntimeState:
         if self.declines:
             bits.append("declines=" + ",".join(f"{k}:{v}" for k, v in sorted(self.declines.items())))
         if include_gains and self.feta_gain_totals:
-            # Read the three scalars once per device, after a completed run.
+            # One host read per device after a completed run.
             totals = [t.tolist() for t in self.feta_gain_totals.values()]
-            mean = sum(s for s, _, _ in totals) / self.feta_calls
-            peak = max(m for _, m, _ in totals)
-            amplified = int(sum(n for _, _, n in totals))
+            mean = sum(t[0] for t in totals) / self.feta_calls
+            peak = max(t[1] for t in totals)
+            amplified = int(sum(t[2] for t in totals))
+            raw_mean = sum(t[3] for t in totals) / self.feta_calls
             bits.extend((f"feta_gain_mean={mean:.6f}", f"feta_gain_max={peak:.6f}",
-                         f"feta_gain_gt1={amplified}/{self.feta_calls}"))
+                         f"feta_gain_gt1={amplified}/{self.feta_calls}",
+                         f"feta_raw_mean={raw_mean:.6f}", f"feta_raw_min={min(t[4] for t in totals):.6f}",
+                         f"feta_raw_max={max(t[5] for t in totals):.6f}"))
         return " ".join(bits)
 
 

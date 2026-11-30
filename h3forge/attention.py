@@ -315,7 +315,7 @@ def _run_flex(state, q, k, v, negative_text_len=None):
 
 def feta_scheduled(state):
     p = state.policy
-    return (p.feta_enabled and p.feta_strength > 0 and p.feta_max_gain > 1
+    return (p.feta_enabled and p.feta_strength != 0 and p.feta_max_gain > 1
             and in_sigma_window(p.feta_window, state.current_sigma))
 
 
@@ -348,24 +348,26 @@ def feta_samples(state, heads, device):
     return state.feta_sample_cache[1]
 
 
-def sampled_feta_gain(policy, qv, kv):
+def sampled_feta_raw_gain(policy, qv, kv):
     """[B,H,T,R,D] samples. Each selected query sees every same-site key."""
     frames = kv.shape[2]
     queries = _sample_indices(frames, 32, kv.device)
     scores = torch.einsum("bhird,bhjrd->bhrij", qv[:, :, queries].float(), kv.float()) * kv.shape[-1] ** -0.5
     probs = scores.softmax(dim=-1)
     self_prob = probs[..., torch.arange(queries.numel(), device=kv.device), queries]
-    gain = (1 - self_prob).mean() * ((frames + policy.feta_strength) / (frames - 1))
-    return gain.clamp(min=1.0, max=policy.feta_max_gain)
+    # A fixed weight's contribution to uniform temporal attention is weight/T.
+    # In automatic mode keep that contribution independent of the window length.
+    weight = frames / 4 if policy.feta_strength < 0 else policy.feta_strength
+    return (1 - self_prob).mean() * ((frames + weight) / (frames - 1))
 
 
 @torch.no_grad()
-def feta_gain(state, q, k) -> torch.Tensor | None:
+def feta_raw_gain(state, q, k) -> torch.Tensor | None:
     if not feta_active(state):
         return None
     rows, heads, _ = feta_samples(state, q.shape[1], q.device)
     indices = (slice(None), heads[:, None, None], rows[None], slice(None))
-    return sampled_feta_gain(state.policy, q[indices], k[indices])
+    return sampled_feta_raw_gain(state.policy, q[indices], k[indices])
 
 
 def _scale_video_output(state, out, gain, *, skip_output_reshape, owned=False):
@@ -445,7 +447,7 @@ def make_attention_override(state, previous=None, *, legacy_sol=False):
                             packed_attention=packed_attention)
 
         if state.policy.feta_enabled:
-            gain = feta_gain(state, q, k)
+            gain = feta_raw_gain(state, q, k)
             if gain is not None:
                 out = _scale_video_output(state, out, gain, skip_output_reshape=skip_output_reshape,
                                           owned=out is not nag_input)

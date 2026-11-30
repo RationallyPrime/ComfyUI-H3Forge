@@ -49,11 +49,13 @@ One compiled `flex_attention` runner is kept per concrete attention shape and ma
 
 The standalone node adds FETA to the selected model attention backend. The existing inline FETA controls on **Sliding Attention + FETA** use the same estimator. The standalone settings take precedence when both nodes configure it.
 
-Forge gathers the target `video` segment as a frame-major latent patch grid. For each sampled head, spatial site and query frame `i`, it computes `P[i,j] = softmax_j(Q[i] · K[j] / sqrt(D))` across all `T` latent frames at that site. The scalar gain is `clamp((T + feta_weight) / (T - 1) × mean(1 - P[i,i]), 1, feta_max_gain)`. This measures same-site similarity in normalized, rotary-positioned Q/K before either sparse kernel selects its links. It estimates the dense temporal statistic and does not require the sparse kernel to expose probabilities.
+Forge gathers the target `video` segment as a frame-major latent patch grid. For each sampled head, spatial site and query frame `i`, it computes `P[i,j] = softmax_j(Q[i] · K[j] / sqrt(D))` across all `T` latent frames at that site. The raw gain is `(T + weight) / (T - 1) × mean(1 - P[i,i])`. This measures same-site similarity in normalized, rotary-positioned Q/K before either sparse kernel selects its links.
+
+Leave `feta_weight` at **−1 (automatic)** to set the additive weight to one quarter of the current latent frame count. A 107-frame H3 shot has 32 latent frames, giving a weight of 8. A context window uses its own latent length. Under uniform temporal attention the raw gain is `1 + weight / T`, so automatic mode keeps the same strength across lengths. Any positive setting uses the literal Enhance-A-Video weight. Previously saved workflows with an explicit weight of 2 still use 2. Select −1 in those workflows to use the calibrated H3 setting.
 
 Forge samples up to eight heads, 128 spatial sites and 32 evenly spaced query frames. All key frames participate. The estimator is exact for the sampled heads and sites through 32 frames. Longer clips approximate the mean over query frames with bounded work linear in `T`. The gain cap defaults to `1.15`. A single-frame clip, zero weight, a unit gain cap, and steps outside the inclusive schedule skip the statistic. [Enhance-A-Video reference estimator](https://github.com/NUS-HPC-AI-Lab/Enhance-A-Video/blob/16a7899e6f55f85ea19f1d3a415c6dc0c4096176/enhance_a_video/enhance.py) · [WanVideoWrapper port](https://github.com/kijai/ComfyUI-WanVideoWrapper/blob/a7439db30bed0c5b5fa437d77ae8a7bb220dfd00/enhance_a_video/enhance.py)
 
-At the end of a completed run, `feta_gain_mean` and `feta_gain_max` summarize the multipliers applied to video rows after rounding to the output dtype. `feta_gain_gt1` gives the number of applications that amplified video over the total number of applications. A summary of `0/148` means FETA executed 148 times with unit gain each time.
+Forge clamps the raw gain to `[1, feta_max_gain]`, multiplies target video features in FP32, and rounds the product once to the model's dtype. At run end, `feta_raw_min`, `feta_raw_mean` and `feta_raw_max` show the estimator before clamping. `feta_gain_mean`, `feta_gain_max` and `feta_gain_gt1` describe the clamped multipliers. For example, `0/148` means every multiplier was one. Even when a multiplier is just above one, an individual BF16 product can round back to its input.
 
 ### Rendering with Sol or Flex, NAG and FETA
 
@@ -305,7 +307,7 @@ Use dense mode and enable FETA:
 ```text
 mode              dense
 feta_enabled      true
-feta_strength     2.0
+feta_strength     -1.0
 feta_max_gain     1.10
 feta_first_layer  6
 feta_last_layer   42
@@ -371,8 +373,7 @@ If the combined result regresses, disable FETA first. Sparse routing and context
 
 ### FETA
 
-`feta_strength`
-: The Enhance-A-Video-style additive weight in the `(T + weight)` gain estimator. This is **not** a direct output multiplier.
+`feta_strength` on Sliding Attention and `feta_weight` on Enhance-A-Video use the same scale. A negative value selects automatic H3 weighting, zero disables the estimator, and a positive value sets the literal additive weight in `T + weight`.
 
 `feta_max_gain`
 : Hard safety cap on the resulting target-video attention-output multiplier.
