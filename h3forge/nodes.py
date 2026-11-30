@@ -7,7 +7,7 @@ import torch
 
 from comfy.patcher_extension import WrappersMP
 
-from .attention import LOG, feta_active, make_attention_override, prune_run_caches
+from .attention import LOG, feta_active, feta_scheduled, make_attention_override, prune_run_caches
 from .beat_refs import BEAT_REFS_KEY, parse_beat_refs
 from .context import (
     AUDIO_CONTEXT_MODES,
@@ -18,7 +18,7 @@ from .context import (
     make_freenoise_wrapper,
 )
 from .layout import padded_spatial_shape
-from .nag import NAG_MODES, NAGConfig, nag_active
+from .nag import NAG_MODES, NAGConfig, nag_active, nag_scheduled
 from .sol import guided_sol, native_dense_backend, native_sol_patch
 from . import renoise
 from .prompt import (
@@ -250,12 +250,26 @@ class H3ForgeNAG:
         return (patched,)
 
 
+def _base_hook(hook):
+    # Fun ControlNet runs before/after its preserved base hook. An outer
+    # stamp wraps original_block, so guidance is scoped to the base call.
+    while type(hook).__name__ == "MiniMaxH3FunControlBlockPatch":
+        hook = hook.previous
+    return hook
+
+
+def _legacy_sol(hook, qualname):
+    return getattr(hook, "__qualname__", "") == qualname and "sol" in hook.__module__.lower()
+
+
 class _BlockStamp:
     def __init__(self, state, index, previous=None):
         self.state, self.index, self.previous = state, index, previous
-        self.sol = native_sol_patch(previous)
+        self.sol = native_sol_patch(_base_hook(previous))
 
     def __call__(self, args, extra):
+        if self.state.bypass_guidance:
+            return self.previous(args, extra) if self.previous is not None else extra["original_block"](args)
         def original(block_args):
             self.state.block_index = self.index
             self.state.block_args = block_args
@@ -291,7 +305,7 @@ class _BlockStamp:
 
                 previous = opts.get("optimized_attention_override")
                 if previous is not None and previous is not getattr(state, "override", None):
-                    legacy = getattr(previous, "__qualname__", "") == "make_override.<locals>.override" and "sol" in previous.__module__.lower()
+                    legacy = _legacy_sol(previous, "make_override.<locals>.override")
                     if legacy and state.policy.mode == "flex_sliding":
                         raise ValueError("Select one sparse kernel: SolAttnH3 or Forge Flex")
                     if state.policy.mode == "flex_sliding" or nag_active(state, opts) or feta_active(state):
@@ -329,6 +343,7 @@ def _run_wrapper(state):
             # Free the NAG sidecar K/V cache when sampling ends; holding it
             # until the next H3Forge run would pin its VRAM through decoding.
             state.nag_runtime = None
+            state.feta_sample_cache = None
             state.in_run = False
             prune_run_caches(state)
             if state.sparse_calls or state.dense_calls:
@@ -338,7 +353,6 @@ def _run_wrapper(state):
 
 def _forward_wrapper(state, configured_options=None):
     def wrapper(executor, x, timestep, context, transformer_options, **kwargs):
-        require_eager_allocations(state.diffusion)
         # Resolve configuration from the model clone whose wrapper ComfyUI
         # preserved. Fall back to runtime options for direct/unit-test callers.
         # A sibling branch therefore cannot inherit whatever another branch
@@ -352,6 +366,20 @@ def _forward_wrapper(state, configured_options=None):
         # DiT block. Never let the previous forward's final block index make that
         # call look like block 49 (which can incorrectly activate FETA).
         state.block_index = None
+        state.current_sigma = None
+        if state.nag is not None or state.policy.feta_window or state.policy.mode == "flex_sliding":
+            state.current_sigma = resolve_sigma(transformer_options)
+            if state.current_sigma is None and timestep is not None:
+                state.current_sigma = float(timestep.flatten()[0]) / 1000
+        if state.policy.mode == "dense" and not (nag_scheduled(state, transformer_options) or feta_scheduled(state)):
+            # A guidance-only clone outside both windows runs the original
+            # backend. No layout preparation, hook rebinding, or sidecars.
+            state.bypass_guidance = True
+            try:
+                return executor(x, timestep, context, transformer_options, **kwargs)
+            finally:
+                state.bypass_guidance = False
+        require_eager_allocations(state.diffusion)
         payload = kwargs.get("minimax_payload") or {}
         layout = payload.get("layout")
         if layout is None:
@@ -366,18 +394,18 @@ def _forward_wrapper(state, configured_options=None):
                     raise
                 state.note_decline(f"layout-error:{type(exc).__name__}")
         state.layout = layout
-        state.current_sigma = resolve_sigma(transformer_options)
-        if state.current_sigma is None and timestep is not None:
-            state.current_sigma = float(timestep.flatten()[0]) / 1000
         if state.policy.mode == "flex_sliding":
             state.step_index, state.total_steps = resolve_step(transformer_options, sigma=state.current_sigma)
         # Sol nodes applied downstream replace the block hooks at graph build
         # time. Compose with the live clone's hooks for this forward only.
         replacements = transformer_options.get("patches_replace", {})
         dit = replacements.get("dit", {})
-        rebound = {key: _BlockStamp(state, key[1], fn) for key, fn in dit.items()
-                   if key[0] == "double_block" and (native_sol_patch(fn) is not None
-                   or getattr(fn, "__qualname__", "") == "_make_stamp.<locals>.stamp" and "sol" in fn.__module__.lower())}
+        rebound = {}
+        for key, fn in dit.items():
+            base = _base_hook(fn)
+            if key[0] == "double_block" and (native_sol_patch(base) is not None
+                                             or _legacy_sol(base, "_make_stamp.<locals>.stamp")):
+                rebound[key] = _BlockStamp(state, key[1], fn)
         if rebound:
             transformer_options = {**transformer_options, "patches_replace": {**replacements, "dit": {**dit, **rebound}}}
         sentinel = object()

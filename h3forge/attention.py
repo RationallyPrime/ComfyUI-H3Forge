@@ -7,7 +7,7 @@ import torch
 
 from .layout import target_segments
 from .nag import apply_nag, nag_active, text_segment
-from .state import in_sigma_window
+from .state import in_sigma_window, persistent_allocations
 
 LOG = "[H3Forge]"
 _COMPILED_FLEX_CACHE: dict = {}
@@ -200,8 +200,9 @@ def _make_block_mask(state, q, *, device, negative_text_len=None):
     # once per offset and eventually fall back to its eager S^2 implementation.
     # Tensor captures are runtime data, so offset values can change without a
     # kernel recompile while each concrete BlockMask remains separately cached.
-    video_offset_runtime = _runtime_int(video_offset, device=device)
-    audio_offset_runtime = _runtime_int(audio_offset, device=device)
+    with persistent_allocations():
+        video_offset_runtime = _runtime_int(video_offset, device=device)
+        audio_offset_runtime = _runtime_int(audio_offset, device=device)
 
     def token_time(idx):
         in_audio = (idx >= audio_start) & (idx < audio_stop)
@@ -266,8 +267,9 @@ def _make_block_mask(state, q, *, device, negative_text_len=None):
 
     builder = _with_private_code(create_block_mask)
     try:
-        block_mask = torch.compile(builder, dynamic=False, fullgraph=True)(
-            mask_mod, B=1, H=None, Q_LEN=layout.seq_len, KV_LEN=kv_len, device=device)
+        with persistent_allocations():
+            block_mask = torch.compile(builder, dynamic=False, fullgraph=True)(
+                mask_mod, B=1, H=None, Q_LEN=layout.seq_len, KV_LEN=kv_len, device=device)
     finally:
         reset_code(builder.__code__)
     state.mask_cache[key] = block_mask
@@ -311,11 +313,16 @@ def _run_flex(state, q, k, v, negative_text_len=None):
     return runner.run(q, k, v, block_mask=mask)
 
 
-def feta_active(state):
+def feta_scheduled(state):
     p = state.policy
     return (p.feta_enabled and p.feta_strength > 0 and p.feta_max_gain > 1
-            and state.block_index is not None and p.feta_first_layer <= state.block_index <= p.feta_last_layer
-            and in_sigma_window(p.feta_window, state.current_sigma)
+            and in_sigma_window(p.feta_window, state.current_sigma))
+
+
+def feta_active(state):
+    p = state.policy
+    return (state.block_index is not None and p.feta_first_layer <= state.block_index <= p.feta_last_layer
+            and feta_scheduled(state)
             and state.layout is not None and state.layout.signature[1] > 1)
 
 
@@ -324,15 +331,21 @@ def _sample_indices(size, limit, device):
 
 
 def feta_samples(state, heads, device):
-    """Absolute frame-major target rows [T,R] and sampled heads."""
+    """Device indices and their sorted CPU row plan for chunked Sol."""
     seg = target_segments(state.layout)
     _, frames, h, w, _ = state.layout.signature
     sites = (h // 2) * (w // 2)
     if frames * sites != seg.video_stop - seg.video_start:
         raise ValueError("H3 target video rows do not match the latent patch grid")
-    rows = seg.video_start + torch.arange(frames, device=device)[:, None] * sites
-    return (rows + _sample_indices(sites, state.policy.feta_max_spatial_samples, device),
-            _sample_indices(heads, state.policy.feta_max_heads, device))
+    key = (seg.video_start, frames, sites, heads, state.policy.feta_max_spatial_samples,
+           state.policy.feta_max_heads, device)
+    if state.feta_sample_cache is None or state.feta_sample_cache[0] != key:
+        rows = seg.video_start + torch.arange(frames, device="cpu")[:, None] * sites
+        rows = rows + _sample_indices(sites, state.policy.feta_max_spatial_samples, "cpu")
+        with persistent_allocations():
+            indices = (rows.to(device), _sample_indices(heads, state.policy.feta_max_heads, device), rows.flatten().tolist())
+            state.feta_sample_cache = key, indices
+    return state.feta_sample_cache[1]
 
 
 def sampled_feta_gain(policy, qv, kv):
@@ -350,7 +363,7 @@ def sampled_feta_gain(policy, qv, kv):
 def feta_gain(state, q, k) -> torch.Tensor | None:
     if not feta_active(state):
         return None
-    rows, heads = feta_samples(state, q.shape[1], q.device)
+    rows, heads, _ = feta_samples(state, q.shape[1], q.device)
     indices = (slice(None), heads[:, None, None], rows[None], slice(None))
     return sampled_feta_gain(state.policy, q[indices], k[indices])
 
@@ -374,6 +387,8 @@ def _scale_video_output(state, out, gain, *, skip_output_reshape, owned=False):
 
 def make_attention_override(state, previous=None, *, legacy_sol=False):
     def override(func, q, k, v, heads, *args, **kwargs):
+        if state.bypass_guidance:
+            return func(q, k, v, heads, *args, **kwargs)
         q, k, v = _unwrap(q), _unwrap(k), _unwrap(v)
         options = kwargs.get("transformer_options") or {}
         active_layout = options.get("h3forge_active_layout")

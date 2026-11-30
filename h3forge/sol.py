@@ -46,7 +46,6 @@ def native_dense_backend(override, forge_override):
 
 def guided_sol(state, patch, h, rope, options, *, nag, feta):
     from comfy.model_management import cast_to
-    from comfy.model_prefetch import pause_malloc_graph
     core = sys.modules[type(patch).__module__]
 
     if patch.vsa or patch.topk_ratio:
@@ -66,19 +65,14 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
     if feta:
         # A CPU index plan lets each producer chunk take a contiguous slice of
         # the plan without a device nonzero()/sync inside the producer.
-        rows, head_ids = feta_samples(state, heads, "cpu")
-        sample_rows = rows.flatten().tolist()
-        head_ids = head_ids.to(h.device)
+        rows, head_ids, sample_rows = feta_samples(state, heads, h.device)
     if nag:
-        # Only the sidecar outlives this block's allocator recording scope.
-        with pause_malloc_graph():
-            if lite:
-                neg_kv = negative_text_kv(state, cfg, state.block_index, heads=heads, head_dim=dim,
-                                          device=h.device, dtype=h.dtype)
-            else:
-                neg_h, neg_rope = negative_text_inputs(state, cfg, state.block_index, h.device, h.dtype)
         if lite:
+            neg_kv = negative_text_kv(state, cfg, state.block_index, heads=heads, head_dim=dim,
+                                      device=h.device, dtype=h.dtype)
             pos_kv = tuple(h.new_empty(1, heads, t1, dim) for _ in range(2))
+        else:
+            neg_h, neg_rope = negative_text_inputs(state, cfg, state.block_index, h.device, h.dtype)
 
     weights = tuple(cast_to(norm.weight, device=h.device) for norm in (attn.q_norm, attn.k_norm))
     offset = 0
@@ -94,7 +88,7 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
         freqs = rope[:, start:stop]
         if feta:
             a, b = bisect_left(sample_rows, start), bisect_left(sample_rows, stop)
-            sites = torch.tensor(sample_rows[a:b], dtype=torch.long, device=h.device) - start
+            sites = rows.flatten()[a:b] - start
         if lite:
             q, k = (packed[:, j].unsqueeze(0).clone(memory_format=torch.contiguous_format) for j in (0, 1))
         elif feta and a < b:

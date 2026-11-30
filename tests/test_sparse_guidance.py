@@ -1,5 +1,5 @@
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace, ModuleType
 
 import pytest
@@ -12,6 +12,7 @@ from fake_minimax import PackedLayout
 from h3forge.layout import target_segments
 from h3forge.state import AttentionPolicy, RuntimeState, sigma_window
 from test_nodes import FakePatcher, _import_nodes
+from test_nag import _make_state
 
 
 def state_for(mode="lite", frames=5):
@@ -128,6 +129,64 @@ def test_window_uses_model_schedule_and_validates_order():
         sigma_window(model, .7, .1)
 
 
+def test_negative_cache_allocations_leave_the_block_recorder(monkeypatch):
+    state = _make_state()
+    paused = False
+    @contextmanager
+    def pause():
+        nonlocal paused
+        assert not paused
+        paused = True
+        try:
+            yield
+        finally:
+            paused = False
+    monkeypatch.setattr(nag, "persistent_allocations", pause)
+    refine = state.diffusion.preprocess_text_embeds
+    def checked_refine(x):
+        assert paused
+        return refine(x)
+    state.diffusion.preprocess_text_embeds = checked_refine
+    counts = []
+    state.blocks[state.block_index].attn.qkv_proj.register_forward_pre_hook(lambda *args: counts.append(paused))
+    for sigma in (1, 1, .8):
+        state.current_sigma = sigma
+        nag.negative_text_kv(state, state.nag, state.block_index, heads=2, head_dim=8, device="cpu", dtype=torch.float32)
+    assert counts == [True, True] and not paused
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the compiled CUDA FlexAttention kernel")
+@torch.inference_mode()
+def test_cuda_flex_dispatch_noop_and_both_nag_modes(monkeypatch):
+    s = state_for(frames=9)
+    # Multiple mask tiles, distinct prompt lengths, and a tight video band.
+    s.layout = PackedLayout(7, 9, 12, 12, 4, refs=[{"kind": "audio", "ref_audio_t": 2}])
+    s.policy.temporal_window = 1
+    s.policy.spatial_radius = .25
+    s.policy.bridge_stride = 0
+    torch.manual_seed(2026)
+    q, k, v = torch.randn(3, 1, 2, s.layout.seq_len, 32, device="cuda", dtype=torch.bfloat16)
+    neg = tuple(torch.randn(1, 2, 11, 32, device=q.device, dtype=q.dtype) for _ in range(2))
+    monkeypatch.setattr(nag, "negative_text_kv", lambda *a, **kw: neg)
+    run = att.make_attention_override(s)
+    opts = dict(skip_reshape=True, skip_output_reshape=True)
+    cfg = s.nag
+    s.nag, s.policy.feta_enabled = None, False
+    baseline = run(forbidden, q, k, v, 2, **opts)
+    s.nag, s.policy.feta_enabled = cfg, True
+    cfg.window = s.policy.feta_window = (.1, .2)
+    assert torch.equal(run(forbidden, q, k, v, 2, **opts), baseline)
+    cfg.window = s.policy.feta_window = None
+    start = target_segments(s.layout).video_start
+    for cfg.mode in nag.NAG_MODES:
+        out = run(forbidden, q, k, v, 2, **opts)
+        assert torch.isfinite(out).all() and out.shape == baseline.shape and out.dtype == baseline.dtype
+        assert torch.equal(out[:, :, :start], baseline[:, :, :start])
+        assert not torch.equal(out[:, :, start:], baseline[:, :, start:])
+    assert (s.sparse_calls, s.dense_calls, s.nag_calls, s.feta_calls) == (4, 0, 2, 2)
+    assert len(s.mask_cache) == 2
+
+
 def install_sol_mock(monkeypatch, name="comfy_extras.nodes_sparse_attention"):
     core = ModuleType(name)
     monkeypatch.setitem(sys.modules, core.__name__, core)
@@ -163,7 +222,8 @@ def make_h3_block_patch(block, i, patch):
 
 @pytest.mark.parametrize("sol_first", [True, False])
 @pytest.mark.parametrize("mode", ["lite", "faithful_selective"])
-def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_first, mode):
+@pytest.mark.parametrize("with_control", [False, True])
+def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_first, mode, with_control):
     nodes = _import_nodes(monkeypatch)
     core = install_sol_mock(monkeypatch, "/opt/ComfyUI/comfy_extras/nodes_sparse_attention" if sol_first
                             else "comfy_extras.nodes_sparse_attention")
@@ -197,6 +257,14 @@ def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_f
             m.model_options["transformer_options"][nodes.FETA_KEY]["feta_window"] = (.7, 1.)
         if not sol_first:
             m = sparse(m)
+        if with_control:
+            from core_source import definitions
+            control = SimpleNamespace(before_block=lambda *a: None, after_block=lambda i, args, out: out)
+            guard = definitions("comfy_extras/nodes_minimax_h3.py", ["MiniMaxH3FunControlBlockPatch"],
+                                {"comfy": SimpleNamespace(model_prefetch=SimpleNamespace(pause_malloc_graph=nullcontext))})
+            previous = m.model_options["transformer_options"]["patches_replace"]["dit"]["double_block", 0]
+            wrapped = guard["MiniMaxH3FunControlBlockPatch"](control, 0, previous)
+            m.set_model_patch_replace(wrapped, "dit", "double_block", 0)
         opts = {**m.model_options["transformer_options"], "minimax_h3_layout": layout, "sigmas": torch.tensor([sigma])}
         def forward(x, t, ctx, options, **kw):
             def original(args):

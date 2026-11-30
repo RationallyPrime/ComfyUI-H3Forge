@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from .layout import target_segments
-from .state import in_sigma_window
+from .state import in_sigma_window, persistent_allocations
 
 LOG = "[H3Forge]"
 
@@ -85,14 +85,18 @@ def text_segment(layout) -> tuple[int, int]:
     return int(text[0][0]), int(text[0][1])
 
 
-def nag_active(state, options=None):
+def nag_scheduled(state, options=None):
     cfg = state.nag
     return (cfg is not None and cfg.scale > 1 and cfg.alpha > 0
             and (cfg.video_strength != 0 or cfg.audio_strength != 0)
-            and state.block_index is not None and cfg.first_block <= state.block_index <= cfg.last_block
             and (state.current_sigma is None or state.current_sigma >= cfg.sigma_end)
             and in_sigma_window(cfg.window, state.current_sigma)
             and not any((options or {}).get("cond_or_uncond") or ()))
+
+
+def nag_active(state, options=None):
+    return (state.block_index is not None and nag_scheduled(state, options)
+            and state.nag.first_block <= state.block_index <= state.nag.last_block)
 
 
 def lite_delta(q, positive_kv, negative_kv, cfg):
@@ -110,7 +114,8 @@ def negative_text_inputs(state, cfg, block_index, device, dtype):
     if runtime is None:
         runtime = state.nag_runtime = NAGRuntime()
     if runtime.refined is None:
-        runtime.refined = state.diffusion.preprocess_text_embeds(cfg.negative_context.to(device=device, dtype=dtype))
+        with persistent_allocations():
+            runtime.refined = state.diffusion.preprocess_text_embeds(cfg.negative_context.to(device=device, dtype=dtype))
     block = state.blocks[block_index]
     args = state.block_args
     if args is None:
@@ -138,7 +143,8 @@ def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, hea
     hidden, rope = negative_text_inputs(state, cfg, block_index, device, dtype)
     runtime = state.nag_runtime
     if key != runtime.cache_key:
-        runtime.kv_cache.clear()
+        with persistent_allocations():
+            runtime.kv_cache.clear()
         runtime.cache_key = key
     block = state.blocks[block_index]
     captured = []
@@ -152,7 +158,8 @@ def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, hea
         # there is no negative SxS attention or second DiT traversal here.
         return q.new_zeros((1, q.shape[2], native_heads * q.shape[-1]))
 
-    block.attn(hidden, rope_freqs=rope, transformer_options={"optimized_attention_override": capture})
+    with persistent_allocations():
+        block.attn(hidden, rope_freqs=rope, transformer_options={"optimized_attention_override": capture})
     if len(captured) != 1:
         raise RuntimeError("native H3 attention did not expose exactly one negative K/V pair")
     runtime.kv_cache[block_index] = captured[0]
