@@ -10,6 +10,7 @@ Experimental MiniMax-H3 inference surgery for native ComfyUI:
 6. **Experimental H3 NAG-Lite** — Normalized Attention Guidance adapted to H3's packed single stream via a negative-text sidecar.
 7. **Masked interval renoise** — re-denoise one region over one stretch of an existing clip and paste it back, leaving the rest of the clip untouched.
 8. **RefMods per beat** — give each beat of a pipe-prompt take its own set of RefMods, so one long take can change location or cast between beats.
+9. **RefPack pipe timeline prompting** — encode pipe-delimited beats against one shared pre-encoded `BEXPLAINS_REFERENCES` bundle (images, videos, and audio) with zero VAE calls.
 
 The project is deliberately a custom-node patch layer. It does **not** fork or modify files under `ComfyUI/comfy/`.
 
@@ -146,6 +147,18 @@ This node uses native Ref2VA preparation once and independently encodes every pr
 
 Use full Ref2VA grammar inside each segment (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) with stable `<Picture i>`, `<Video i>`, and `<Audio i>` labels. All segments share one reference payload. Native `MiniMaxH3AddGuide` can add image, clip, or audio anchors at specific frames when that is the desired control.
 
+### H3 Forge — RefPack Pipe Timeline Prompt
+
+Shared-timeline adapter for pre-encoded [ComfyUI-RefPacks](https://github.com/BExplains/ComfyUI-RefPacks) + [ComfyUI-MiniMax-H3-RefPacks](https://github.com/BExplains/ComfyUI-MiniMax-H3-RefPacks) bundles (`BEXPLAINS_REFERENCES`). It connects directly to `BExplainsLoadRefPacksReferences`, `BExplainsAddRefPack`, or `BExplainsMergeRefPackBundles`, reuses the cached visual/audio reference latents and vision frames once across every pipe-delimited beat, and makes **zero VAE or Audio VAE calls**.
+
+- **Shared-timeline scope:** all beats in the timeline share the same pre-encoded reference set (mixed images, videos, and audio in native presentation order: `<Picture 1..>`, `<Video 1..>`, `<Audio 1..>`). Unmarked RefPack blocks stay active in every context window and compose cleanly with `H3 Forge — RefMods Per Beat` when additional per-beat RefMods are bridged on top.
+- **Zero import-time dependency:** H3Forge still requires no extra Python package; `ComfyUI-RefPacks` and `ComfyUI-MiniMax-H3-RefPacks` are resolved lazily only when this node executes. Foreign packs (such as Flux 2 or LTXV) are rejected before latent allocation or Qwen3-VL runs.
+- **`allow_raw_prompt` for dialogue and scored shots:** when no audio RefPack is included, RefPacks' compiled mode inserts `No dialogue.` and `No music is requested.`. Enable `allow_raw_prompt` to pass structured 6-section H3 beats (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) verbatim per beat while keeping the shared reference tensors attached. Because `global_prompt` is composed before RefPacks assembly, `subject_definitions:` can live once in `global_prompt` while each beat carries its own dialogue and score.
+- **Video windowing (`compress_motion`):** off (default) slices cached video references to the leading window capped at the snapped `17k + 5` output length without mutating the input reference set; on passes complete source video clips.
+- **Wiring:** connect `positive` to the sampler, `LATENT` to `H3 Forge — Timeline Context Windows` (or directly to the sampler, optionally via `MiniMaxH3AddGuide` for FL2VA keyframes), and `reference_map` to a preview-text node.
+
+Validation note: CPU unit tests verify multi-beat payload assembly, video windowing, raw-prompt preservation, context-window packing, and real `.references.safetensors` round-trips against `ComfyUI-RefPacks` and `ComfyUI-MiniMax-H3-RefPacks`. Live pretrained GPU generation with RefPacks on a GPU pod remains to be tested.
+
 ### H3 Forge — RefMods Per Beat (experimental)
 
 A RefMod (ComfyUI-MiniMaxH3Mod) is conditioning, not a weight patch: its Continuum RefMod Bridge appends one reference block per loaded mod to `minimax_refs`, and H3 packs each block's rows between the text and the targets. Every context window is its own forward pass, so a window can be handed a subset of those blocks. This node says which mods each beat of a pipe prompt sees.
@@ -244,6 +257,7 @@ Six nodes should appear:
 - `H3 Forge — Timeline Context Windows`
 - `H3 Forge — Pipe Timeline Prompt`
 - `H3 Forge — Reference Pipe Timeline Prompt`
+- `H3 Forge — RefPack Pipe Timeline Prompt` (requires `ComfyUI-RefPacks` + `ComfyUI-MiniMax-H3-RefPacks` at run time)
 - `H3 Forge — Normalized Attention Guidance` (experimental)
 
 The attention, context, and NAG nodes accept and return `MODEL`; insert them after the H3 model loader and before sampling. The timeline context node also returns the AV `LATENT`: its own empty one for text-to-video, replacing `Empty MiniMax H3 AV Latent`, or a connected one from the Image to Video or Reference Pipe node passed through. They can be wired in any order — the attention and NAG nodes configure one shared H3Forge runtime. The text-only pipe node accepts MiniMax's `CLIP` and returns positive `CONDITIONING`. The reference pipe node additionally accepts the appropriate VAEs and image, video, or audio references, returning both positive `CONDITIONING` and the native AV `LATENT`. The NAG node additionally takes negative `CONDITIONING`.
