@@ -56,6 +56,10 @@ def _qkv(layout):
     return q, k, v
 
 
+def _reference_attention(q, k, v, negative_text_len):
+    return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+
 def test_nag_combine_is_identity_at_scale_one():
     z_pos = torch.randn(1, 2, 4, 8)
     z_neg = torch.randn(1, 2, 4, 8)
@@ -96,7 +100,7 @@ def test_apply_nag_touches_only_target_rows(mode):
     state = _make_state(mode=mode)
     q, k, v = _qkv(state.layout)
     out = torch.zeros(1, HEADS, state.layout.seq_len, HEAD_DIM)
-    result = apply_nag(state, q, k, v, out, skip_output_reshape=True)
+    result = apply_nag(state, q, k, v, out, skip_output_reshape=True, packed_attention=_reference_attention)
     assert torch.count_nonzero(result[:, :, :3]) == 0
     assert torch.count_nonzero(result[:, :, 3:7]) > 0
     assert torch.count_nonzero(result[:, :, 7:]) > 0
@@ -150,7 +154,7 @@ def test_delta_is_zero_when_sidecar_equals_positive_text(monkeypatch):
         monkeypatch.setattr(nag, "negative_text_kv",
                             lambda *args, **kwargs: (k[:, :, 0:3], v[:, :, 0:3]))
         out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        result = apply_nag(state, q, k, v, out, skip_output_reshape=True)
+        result = apply_nag(state, q, k, v, out, skip_output_reshape=True, packed_attention=_reference_attention)
         assert torch.allclose(result, out, atol=1e-5)
 
 

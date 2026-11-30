@@ -5,8 +5,9 @@ from typing import Callable, NamedTuple
 
 import torch
 
-from .layout import target_segments, video_shape_from_layout
-from .nag import apply_nag
+from .layout import target_segments
+from .nag import apply_nag, nag_active, text_segment
+from .state import in_sigma_window, persistent_allocations
 
 LOG = "[H3Forge]"
 _COMPILED_FLEX_CACHE: dict = {}
@@ -169,6 +170,8 @@ def _make_block_mask(state, q, *, device, negative_text_len=None):
     from torch.nn.attention.flex_attention import create_block_mask
 
     layout = state.layout
+    if negative_text_len is not None and negative_text_len == layout.signature[0]:
+        negative_text_len = None
     p = state.policy
     seg = target_segments(layout)
     _, latent_t, latent_h, latent_w, audio_t = layout.signature
@@ -197,8 +200,9 @@ def _make_block_mask(state, q, *, device, negative_text_len=None):
     # once per offset and eventually fall back to its eager S^2 implementation.
     # Tensor captures are runtime data, so offset values can change without a
     # kernel recompile while each concrete BlockMask remains separately cached.
-    video_offset_runtime = _runtime_int(video_offset, device=device)
-    audio_offset_runtime = _runtime_int(audio_offset, device=device)
+    with persistent_allocations():
+        video_offset_runtime = _runtime_int(video_offset, device=device)
+        audio_offset_runtime = _runtime_int(audio_offset, device=device)
 
     def token_time(idx):
         in_audio = (idx >= audio_start) & (idx < audio_stop)
@@ -242,8 +246,6 @@ def _make_block_mask(state, q, *, device, negative_text_len=None):
 
     kv_len = layout.seq_len
     if negative_text_len is not None:
-        from .nag import text_segment
-
         text_start, text_stop = text_segment(layout)
         if text_start != 0:
             raise ValueError("native H3 text must lead the packed stream")
@@ -265,8 +267,9 @@ def _make_block_mask(state, q, *, device, negative_text_len=None):
 
     builder = _with_private_code(create_block_mask)
     try:
-        block_mask = torch.compile(builder, dynamic=False, fullgraph=True)(
-            mask_mod, B=1, H=None, Q_LEN=layout.seq_len, KV_LEN=kv_len, device=device)
+        with persistent_allocations():
+            block_mask = torch.compile(builder, dynamic=False, fullgraph=True)(
+                mask_mod, B=1, H=None, Q_LEN=layout.seq_len, KV_LEN=kv_len, device=device)
     finally:
         reset_code(builder.__code__)
     state.mask_cache[key] = block_mask
@@ -289,9 +292,11 @@ def _run_flex(state, q, k, v, negative_text_len=None):
     # Dynamo's per-code-object recompile budget is per runner too (see
     # _with_private_code). A runner therefore never meets a second mask
     # specialization and never approaches that budget.
+    if negative_text_len is not None and negative_text_len == state.layout.signature[0]:
+        negative_text_len = None
     shape = (str(q.device), q.dtype, int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3]))
     spec = _mask_specialization(state)
-    key = (shape, spec, negative_text_len)
+    key = (shape, spec, negative_text_len, q.stride(), k.stride(), v.stride())
     runner = _COMPILED_FLEX_CACHE.pop(key, None)
     if runner is None:
         print(f"{LOG} compiling flex_attention runner for (device, dtype, B, H, S, D)={shape} "
@@ -308,47 +313,59 @@ def _run_flex(state, q, k, v, negative_text_len=None):
     return runner.run(q, k, v, block_mask=mask)
 
 
+def feta_scheduled(state):
+    p = state.policy
+    return (p.feta_enabled and p.feta_strength > 0 and p.feta_max_gain > 1
+            and in_sigma_window(p.feta_window, state.current_sigma))
+
+
+def feta_active(state):
+    p = state.policy
+    return (state.block_index is not None and p.feta_first_layer <= state.block_index <= p.feta_last_layer
+            and feta_scheduled(state)
+            and state.layout is not None and state.layout.signature[1] > 1)
+
+
+def _sample_indices(size, limit, device):
+    return torch.linspace(0, size - 1, min(size, limit), device=device).round().long()
+
+
+def feta_samples(state, heads, device):
+    """Device indices and their sorted CPU row plan for chunked Sol."""
+    seg = target_segments(state.layout)
+    _, frames, h, w, _ = state.layout.signature
+    sites = (h // 2) * (w // 2)
+    if frames * sites != seg.video_stop - seg.video_start:
+        raise ValueError("H3 target video rows do not match the latent patch grid")
+    key = (seg.video_start, frames, sites, heads, state.policy.feta_max_spatial_samples,
+           state.policy.feta_max_heads, device)
+    if state.feta_sample_cache is None or state.feta_sample_cache[0] != key:
+        rows = seg.video_start + torch.arange(frames, device="cpu")[:, None] * sites
+        rows = rows + _sample_indices(sites, state.policy.feta_max_spatial_samples, "cpu")
+        with persistent_allocations():
+            indices = (rows.to(device), _sample_indices(heads, state.policy.feta_max_heads, device), rows.flatten().tolist())
+            state.feta_sample_cache = key, indices
+    return state.feta_sample_cache[1]
+
+
+def sampled_feta_gain(policy, qv, kv):
+    """[B,H,T,R,D] samples. Each selected query sees every same-site key."""
+    frames = kv.shape[2]
+    queries = _sample_indices(frames, 32, kv.device)
+    scores = torch.einsum("bhird,bhjrd->bhrij", qv[:, :, queries].float(), kv.float()) * kv.shape[-1] ** -0.5
+    probs = scores.softmax(dim=-1)
+    self_prob = probs[..., torch.arange(queries.numel(), device=kv.device), queries]
+    gain = (1 - self_prob).mean() * ((frames + policy.feta_strength) / (frames - 1))
+    return gain.clamp(min=1.0, max=policy.feta_max_gain)
+
+
 @torch.no_grad()
 def feta_gain(state, q, k) -> torch.Tensor | None:
-    """H3-native FETA-style gain from temporal off-diagonal video attention.
-
-    Only target-video rows participate. The diagnostic samples spatial sites and
-    heads, preserving same-site temporal correspondence and avoiding an S² map.
-    Returns a zero-dim device tensor (never converted to a Python float on the
-    hot path — that would force a GPU→CPU synchronization per FETA-enabled
-    block), or None when FETA does not apply to this call.
-    """
-    p = state.policy
-    if not p.feta_enabled or state.layout is None or state.block_index is None:
+    if not feta_active(state):
         return None
-    if not (p.feta_first_layer <= state.block_index <= p.feta_last_layer):
-        return None
-
-    seg = target_segments(state.layout)
-    latent_t, frame_rows = video_shape_from_layout(state.layout)
-    if latent_t < 2:
-        return None
-
-    qv = q[:, :, seg.video_start:seg.video_stop, :].reshape(q.shape[0], q.shape[1], latent_t, frame_rows, q.shape[-1])
-    kv = k[:, :, seg.video_start:seg.video_stop, :].reshape(k.shape[0], k.shape[1], latent_t, frame_rows, k.shape[-1])
-
-    h_take = min(qv.shape[1], max(1, p.feta_max_heads))
-    r_take = min(frame_rows, max(1, p.feta_max_spatial_samples))
-    h_idx = torch.linspace(0, qv.shape[1] - 1, h_take, device=q.device).round().long()
-    r_idx = torch.linspace(0, frame_rows - 1, r_take, device=q.device).round().long()
-    qv = qv[:, h_idx][:, :, :, r_idx].float()
-    kv = kv[:, h_idx][:, :, :, r_idx].float()
-
-    # [B,H,T,R,D] x same -> [B,H,R,T,T], same spatial site only.
-    scores = torch.einsum("bhtrd,bhurd->bhrtu", qv, kv) * (q.shape[-1] ** -0.5)
-    probs = scores.softmax(dim=-1)
-    # Match Enhance-A-Video/FETA's scalar form: mean off-diagonal attention
-    # multiplied by (T + weight), clamped to at least one. We sample heads and
-    # spatial sites, but do not alter the estimator itself.
-    diag_sum = probs.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
-    mean_offdiag = (latent_t - diag_sum).mean() / max(latent_t * (latent_t - 1), 1)
-    gain = mean_offdiag * (latent_t + p.feta_strength)
-    return gain.clamp(min=1.0, max=float(p.feta_max_gain))
+    rows, heads, _ = feta_samples(state, q.shape[1], q.device)
+    indices = (slice(None), heads[:, None, None], rows[None], slice(None))
+    return sampled_feta_gain(state.policy, q[indices], k[indices])
 
 
 def _scale_video_output(state, out, gain, *, skip_output_reshape, owned=False):
@@ -368,8 +385,10 @@ def _scale_video_output(state, out, gain, *, skip_output_reshape, owned=False):
     return out
 
 
-def make_attention_override(state):
+def make_attention_override(state, previous=None, *, legacy_sol=False):
     def override(func, q, k, v, heads, *args, **kwargs):
+        if state.bypass_guidance:
+            return func(q, k, v, heads, *args, **kwargs)
         q, k, v = _unwrap(q), _unwrap(k), _unwrap(v)
         options = kwargs.get("transformer_options") or {}
         active_layout = options.get("h3forge_active_layout")
@@ -378,6 +397,17 @@ def make_attention_override(state):
         reason = _can_sparse(state, q, kwargs)
         skip_output_reshape = bool(kwargs.get("skip_output_reshape", False))
         sparse_active = False
+
+        if previous is not None:
+            original = func
+            def upstream(qp, kp, vp, hp, *a, **kw):
+                def fallback(qd, kd, vd, hd, *da, **dk):
+                    if legacy_sol and state.block_index is not None and qd.shape[2] == state.layout.seq_len:
+                        raise RuntimeError(f"{LOG} SolAttnH3 declined packed attention; set its dense warmup to zero "
+                                           "or select native Model Sparse Attention")
+                    return original(qd, kd, vd, hd, *da, **dk)
+                return previous(fallback, qp, kp, vp, hp, *a, **kw)
+            func = upstream
 
         if reason is None:
             try:
@@ -389,48 +419,37 @@ def make_attention_override(state):
                 else:
                     out = raw.transpose(1, 2).reshape(raw.shape[0], raw.shape[2], heads * raw.shape[3])
             except Exception as exc:
-                if state.policy.strict:
-                    raise RuntimeError(f"{LOG} sparse attention failed: {type(exc).__name__}: {exc}") from exc
-                state.note_decline(f"flex-error:{type(exc).__name__}")
-                state.dense_calls += 1
-                out = _dense(func, q, k, v, heads, args, kwargs)
+                raise RuntimeError(f"{LOG} sparse attention failed: {type(exc).__name__}: {exc}") from exc
         else:
-            if state.policy.strict and reason not in {
+            if reason not in {
                 "mode=dense", "not-dit-block", "first-dense-layers", "first-dense-steps",
             }:
                 raise RuntimeError(f"{LOG} sparse attention contract declined: {reason}")
-            state.note_decline(reason)
-            state.dense_calls += 1
             out = _dense(func, q, k, v, heads, args, kwargs)
+            if legacy_sol and state.block_index is not None:
+                state.sparse_calls += 1
+            else:
+                state.note_decline(reason)
+                state.dense_calls += 1
 
         nag_input = out
-        if state.nag is not None:
+        if nag_active(state, options):
             def packed_attention(qn, kn, vn, negative_text_len):
                 if sparse_active:
                     return _run_flex(state, qn, kn, vn, negative_text_len=negative_text_len)
+                if legacy_sol and qn.shape[2] != kn.shape[2]:
+                    raise ValueError("SolAttnH3 requires equal text lengths for packed NAG; native Sol handles both")
                 return _dense(func, qn, kn, vn, heads, args, {**kwargs, "skip_output_reshape": True})
 
-            try:
-                out = apply_nag(state, q, k, v, out, skip_output_reshape=skip_output_reshape,
-                                transformer_options=options, attn_mask=kwargs.get("mask"),
-                                packed_attention=packed_attention)
-            except Exception as exc:
-                if state.nag.strict or state.policy.strict:
-                    raise RuntimeError(f"{LOG} NAG failed: {type(exc).__name__}: {exc}") from exc
-                state.note_decline(f"nag-error:{type(exc).__name__}")
+            out = apply_nag(state, q, k, v, out, skip_output_reshape=skip_output_reshape,
+                            transformer_options=options, attn_mask=kwargs.get("mask"),
+                            packed_attention=packed_attention)
 
         if state.policy.feta_enabled:
-            try:
-                gain = feta_gain(state, q, k)
-                if gain is not None:
-                    # A NAG-cloned output is exclusively ours: scale it in place
-                    # instead of cloning the packed tensor a second time.
-                    out = _scale_video_output(state, out, gain, skip_output_reshape=skip_output_reshape,
-                                              owned=out is not nag_input)
-            except Exception as exc:
-                if state.policy.strict:
-                    raise RuntimeError(f"{LOG} FETA failed: {type(exc).__name__}: {exc}") from exc
-                state.note_decline(f"feta-error:{type(exc).__name__}")
+            gain = feta_gain(state, q, k)
+            if gain is not None:
+                out = _scale_video_output(state, out, gain, skip_output_reshape=skip_output_reshape,
+                                          owned=out is not nag_input)
         return out
 
     return override

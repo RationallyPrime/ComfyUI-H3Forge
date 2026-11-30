@@ -1,8 +1,36 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
+
+
+def sigma_window(model, start_percent, end_percent):
+    if not 0 <= start_percent <= end_percent <= 1:
+        raise ValueError("expected 0 <= start_percent <= end_percent <= 1")
+    if (start_percent, end_percent) == (0, 1):
+        return None
+    sampling = model.get_model_object("model_sampling")
+    return float(sampling.percent_to_sigma(end_percent)), float(sampling.percent_to_sigma(start_percent))
+
+
+def in_sigma_window(window, sigma):
+    if window is None:
+        return True
+    if sigma is None:
+        raise ValueError("a scheduled H3 guidance node needs the current sampler sigma")
+    return window[0] <= sigma <= window[1]
+
+
+def persistent_allocations():
+    """Core's allocation scope for buffers that survive the current block."""
+    try:
+        from comfy.model_prefetch import pause_malloc_graph
+    except ImportError:
+        # Older cores use the per-model recorder rejected by require_eager_allocations.
+        return nullcontext()
+    return pause_malloc_graph()
 
 
 def require_eager_allocations(diffusion):
@@ -35,6 +63,7 @@ class AttentionPolicy:
     feta_last_layer: int = 42
     feta_max_spatial_samples: int = 128
     feta_max_heads: int = 8
+    feta_window: tuple[float, float] | None = None
 
     def __post_init__(self):
         if self.feta_first_layer > self.feta_last_layer:
@@ -55,8 +84,10 @@ class RuntimeState:
     total_steps: int | None = None
     current_sigma: float | None = None
     in_run: bool = False
+    bypass_guidance: bool = False
     nag: Any = None
     nag_runtime: Any = None
+    feta_sample_cache: tuple | None = None
     diffusion: Any = None
     blocks: Any = None
     mask_cache: OrderedDict = field(default_factory=OrderedDict)
@@ -86,6 +117,7 @@ class RuntimeState:
         # run whose forwards never resolve (e.g. an aborted sample).
         self.nag = None
         self.nag_runtime = None
+        self.feta_sample_cache = None
         if self.default_policy is not None:
             self.policy = self.default_policy
         self.dense_calls = 0
