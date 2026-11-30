@@ -1,6 +1,7 @@
 """Guidance at ComfyUI's native H3 Sol producer and output projection seams."""
 from bisect import bisect_left
 from inspect import getclosurevars
+import sys
 from types import SimpleNamespace
 
 import torch
@@ -10,17 +11,25 @@ from .layout import target_segments
 from .nag import NAG_CHUNK, lite_delta, nag_combine, negative_text_inputs, negative_text_kv, text_segment
 
 
+def _native_sparse_module(callback):
+    # nodes.load_custom_node also imports comfy_extras files under their full
+    # filesystem path, creating a distinct class from the package import.
+    name = getattr(callback, "__module__", "")
+    if name == "comfy_extras.nodes_sparse_attention" or name.replace("\\", "/").endswith("/comfy_extras/nodes_sparse_attention"):
+        return sys.modules[name]
+    return None
+
+
 def native_sol_patch(callback):
     # Core exposes the registered block/attention callable, but does not publish
     # its configured SparseAttnPatch in transformer_options. Read only the
     # state of the two closures made by core's make_h3_block_patch.
-    if (getattr(callback, "__module__", "") != "comfy_extras.nodes_sparse_attention"
-            or not getattr(callback, "__qualname__", "").startswith("make_h3_block_patch.<locals>.")):
+    module = _native_sparse_module(callback)
+    if module is None or not getattr(callback, "__qualname__", "").startswith("make_h3_block_patch.<locals>."):
         return None
-    from comfy_extras.nodes_sparse_attention import SparseAttnPatch
 
     patch = getclosurevars(callback).nonlocals.get("patch")
-    if not isinstance(patch, SparseAttnPatch):
+    if not isinstance(patch, module.SparseAttnPatch):
         raise RuntimeError("unrecognized ComfyUI H3 sparse producer registration")
     return patch
 
@@ -29,7 +38,7 @@ def native_dense_backend(override, forge_override):
     # A native Sol installed after Forge wraps the Forge override itself.
     # For an explicitly dense Sol step, unwrap the native dispatcher so the
     # same NAG/FETA is not applied once in each override.
-    if (getattr(override, "__module__", "") == "comfy_extras.nodes_sparse_attention"
+    if (_native_sparse_module(override) is not None
             and getattr(override, "__qualname__", "") == "make_attention_override.<locals>.override"):
         override = getclosurevars(override).nonlocals["previous"]
     return None if override is forge_override else override
@@ -38,7 +47,7 @@ def native_dense_backend(override, forge_override):
 def guided_sol(state, patch, h, rope, options, *, nag, feta):
     from comfy.model_management import cast_to
     from comfy.model_prefetch import pause_malloc_graph
-    from comfy_extras.nodes_sparse_attention import ck, h3_sparse_attention
+    core = sys.modules[type(patch).__module__]
 
     if patch.vsa or patch.topk_ratio:
         raise ValueError("H3Forge guidance on the native sparse producer requires selection=sol-attn")
@@ -94,7 +103,7 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
             freqs = freqs[:, sites]
         else:
             return raw
-        ck.rms_rope_split_half_(q, k, freqs, *weights, epsilon=attn.q_norm.eps, rot_dim=freqs.shape[-3] * 2)
+        core.ck.rms_rope_split_half_(q, k, freqs, *weights, epsilon=attn.q_norm.eps, rot_dim=freqs.shape[-3] * 2)
         if feta and a < b:
             if lite:
                 q_samples.append(q[0, sites[:, None], head_ids[None, :]])
@@ -120,7 +129,7 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
         # exact conditioning sinks and per-block/per-branch pooled statistics.
         view = SimpleNamespace(heads=heads, head_dim=dim, q_norm=attn.q_norm, k_norm=attn.k_norm,
                                qkv_proj=project, out_proj=lambda out: out.view(-1, heads, dim))
-        return h3_sparse_attention(view, x, freqs, opts, patch, state.block_index)
+        return core.h3_sparse_attention(view, x, freqs, opts, patch, state.block_index)
 
     out = producer(h, rope, options, projection if lite or feta else attn.qkv_proj)
     if nag and not lite:

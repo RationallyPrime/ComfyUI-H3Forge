@@ -128,8 +128,8 @@ def test_window_uses_model_schedule_and_validates_order():
         sigma_window(model, .7, .1)
 
 
-def install_sol_mock(monkeypatch):
-    core = ModuleType("comfy_extras.nodes_sparse_attention")
+def install_sol_mock(monkeypatch, name="comfy_extras.nodes_sparse_attention"):
+    core = ModuleType(name)
     monkeypatch.setitem(sys.modules, core.__name__, core)
     monkeypatch.setitem(sys.modules, "comfy.model_prefetch", SimpleNamespace(pause_malloc_graph=nullcontext))
     monkeypatch.setitem(sys.modules, "comfy.model_management", SimpleNamespace(cast_to=lambda w, device: w.to(device)))
@@ -165,7 +165,8 @@ def make_h3_block_patch(block, i, patch):
 @pytest.mark.parametrize("mode", ["lite", "faithful_selective"])
 def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_first, mode):
     nodes = _import_nodes(monkeypatch)
-    core = install_sol_mock(monkeypatch)
+    core = install_sol_mock(monkeypatch, "/opt/ComfyUI/comfy_extras/nodes_sparse_attention" if sol_first
+                            else "comfy_extras.nodes_sparse_attention")
     st = state_for(mode)
     layout = st.layout
     torch.manual_seed(123)
