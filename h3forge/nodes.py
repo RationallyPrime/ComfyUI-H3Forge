@@ -231,17 +231,30 @@ class H3ForgeNAG:
     DESCRIPTION = (
         "Experimental negative-prompt guidance on target H3 video and audio at CFG 1. Lite guides "
         "the text contribution. Faithful selective evaluates a second packed attention on selected "
-        "blocks. Both apply one L1 cap per target token across all heads."
+        "blocks. Both apply one L1 cap per target token across all heads. A pipe-prompt negative guides "
+        "each context window with its own segment."
     )
 
     def patch(self, model, negative, mode, nag_scale, nag_tau, nag_alpha, nag_sigma_end,
               first_block, last_block, video_strength, audio_strength, strict=None, start_percent=0.0, end_percent=1.0):
         diffusion = _require_h3(model)
+        if negative is None:
+            return (model,)  # a prompt node with no negative text
         if len(negative) != 1:
             raise ValueError(f"{LOG} NAG expects exactly one negative conditioning entry, got {len(negative)}")
+        # A pipe-prompt negative guides each window with its own segment; h3forge_nag_off names segments
+        # that have none.
+        context, meta = negative[0][0], negative[0][1]
+        off = set(meta.get("h3forge_nag_off", ()))
+        segments = tuple(None if i in off else s
+                         for i, s in enumerate(meta.get("h3forge_prompt_segments", ())))
+        if segments and all(s is None for s in segments):
+            return (model,)
+        if len(segments) == 1:
+            segments = ()
         try:
             config = NAGConfig(
-                negative_context=negative[0][0], mode=mode, scale=nag_scale, tau=nag_tau,
+                negative_context=context, segments=segments, mode=mode, scale=nag_scale, tau=nag_tau,
                 alpha=nag_alpha, sigma_end=nag_sigma_end, first_block=first_block,
                 last_block=last_block, video_strength=video_strength,
                 audio_strength=audio_strength,
@@ -255,6 +268,21 @@ class H3ForgeNAG:
         patched, opts = _acquire_runtime(model, diffusion)
         opts[NAG_KEY] = config
         return (patched,)
+
+
+def nag_from_segment(model, first):
+    """The model with its per-segment NAG negatives read from segment ``first`` on (0-based).
+
+    For a caller that samples part of a longer list of prompts: the first context window, or a
+    single unwindowed pass, then uses segment ``first`` instead of segment 0. A model without
+    per-segment NAG is returned as it is.
+    """
+    config = model.model_options.get("transformer_options", {}).get(NAG_KEY)
+    if config is None or not config.segments:
+        return model
+    patched, opts = _acquire_runtime(model, _require_h3(model))
+    opts[NAG_KEY] = replace(config, first_segment=int(first))
+    return patched
 
 
 def _base_hook(hook):

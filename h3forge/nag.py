@@ -21,6 +21,8 @@ LOG = "[H3Forge]"
 # not "the official NAG implementation for H3".
 NAG_MODES = ("lite", "faithful_selective")
 NAG_CHUNK = 1024
+# (index, count) of the prompt segment the current context window carries, set by the context wrapper.
+PROMPT_WINDOW_KEY = "h3forge_prompt_window"
 
 
 @dataclass
@@ -36,6 +38,30 @@ class NAGConfig:
     video_strength: float = 1.0
     audio_strength: float = 0.5
     window: tuple[float, float] | None = None
+    # One negative per prompt segment (None: that segment's windows run unguided). Empty means
+    # negative_context guides every window.
+    segments: tuple[torch.Tensor | None, ...] = ()
+    # Set by a caller that samples part of a longer list of prompts (one take of a run, say): the index of
+    # the segment its first window uses. Without it the segments must match the positive's one for one.
+    first_segment: int | None = None
+
+    def segment_for(self, options) -> tuple[int, torch.Tensor | None]:
+        """The negative for the window being denoised, with its index as a cache key."""
+        if not self.segments:
+            return 0, self.negative_context
+        window = (options or {}).get(PROMPT_WINDOW_KEY)
+        first = self.first_segment
+        if first is not None:
+            index = first + (window[0] if window else 0)
+            if index >= len(self.segments) or (window and first + window[1] > len(self.segments)):
+                raise ValueError(f"{LOG} the NAG negative has {len(self.segments)} prompt segments, but this "
+                                 f"sampling starts at segment {first + 1} and needs {window[1] if window else 1}")
+            return index, self.segments[index]
+        if window is None or window[1] != len(self.segments):
+            raise ValueError(
+                f"{LOG} the NAG negative has {len(self.segments)} prompt segments, so the context windows need "
+                f"a positive pipe prompt with the same number of segments (got {window[1] if window else 'none'})")
+        return window[0], self.segments[window[0]]
 
     def __post_init__(self):
         if self.mode not in NAG_MODES:
@@ -48,17 +74,18 @@ class NAGConfig:
             raise ValueError(f"nag_scale must be >= 1, got {self.scale}")
         if self.tau < 1.0:
             raise ValueError(f"nag_tau must be >= 1, got {self.tau}")
-        if self.negative_context.ndim != 3 or self.negative_context.shape[0] != 1:
-            raise ValueError(
-                f"negative conditioning must be a [1, tokens, channels] context, "
-                f"got {tuple(self.negative_context.shape)}"
-            )
+        for context in (self.negative_context, *(s for s in self.segments if s is not None)):
+            if context.ndim != 3 or context.shape[0] != 1:
+                raise ValueError(
+                    f"negative conditioning must be a [1, tokens, channels] context, "
+                    f"got {tuple(context.shape)}"
+                )
 
 
 @dataclass
 class NAGRuntime:
-    refined: torch.Tensor | None = None
-    kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    refined: dict[int, torch.Tensor] = field(default_factory=dict)  # by prompt segment
+    kv_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
     cache_key: tuple | None = None
 
 
@@ -96,7 +123,8 @@ def nag_scheduled(state, options=None):
 
 def nag_active(state, options=None):
     return (state.block_index is not None and nag_scheduled(state, options)
-            and state.nag.first_block <= state.block_index <= state.nag.last_block)
+            and state.nag.first_block <= state.block_index <= state.nag.last_block
+            and state.nag.segment_for(options)[1] is not None)
 
 
 def lite_delta(q, positive_kv, negative_kv, cfg):
@@ -106,16 +134,18 @@ def lite_delta(q, positive_kv, negative_kv, cfg):
     return nag_combine(pos, neg, cfg.scale, cfg.tau, cfg.alpha) - pos
 
 
-def negative_text_inputs(state, cfg, block_index, device, dtype):
+def negative_text_inputs(state, cfg, block_index, device, dtype, options=None):
     """Modulated text and its native rotary table, shared by both NAG backends."""
     from comfy.ldm.minimax.model import rope_rotation_table
 
     runtime = state.nag_runtime
     if runtime is None:
         runtime = state.nag_runtime = NAGRuntime()
-    if runtime.refined is None:
+    segment, context = cfg.segment_for(options)
+    if segment not in runtime.refined:
         with persistent_allocations():
-            runtime.refined = state.diffusion.preprocess_text_embeds(cfg.negative_context.to(device=device, dtype=dtype))
+            runtime.refined[segment] = state.diffusion.preprocess_text_embeds(context.to(device=device, dtype=dtype))
+    refined = runtime.refined[segment]
     block = state.blocks[block_index]
     args = state.block_args
     if args is None:
@@ -124,7 +154,7 @@ def negative_text_inputs(state, cfg, block_index, device, dtype):
     text_row = next(row for a, _, row in args["mod_segments"]
                     if a < text_stop and isinstance(row, int) and row % 3 == 1)
     shift, scale, *_ = block.adaln_proj(args["t_emb"])
-    hidden = block.norm1(runtime.refined[0])
+    hidden = block.norm1(refined[0])
     hidden = hidden * (1 + scale[text_row].to(hidden.dtype)) + shift[text_row].to(hidden.dtype)
     positions = torch.zeros(hidden.shape[0], 3, dtype=torch.float64)
     positions[:, 0] = torch.arange(hidden.shape[0], dtype=torch.float64)
@@ -134,13 +164,14 @@ def negative_text_inputs(state, cfg, block_index, device, dtype):
 
 @torch.no_grad()
 def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, head_dim: int,
-                     device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
+                     device, dtype, options=None) -> tuple[torch.Tensor, torch.Tensor]:
     """Project and cache the negative text's normalized, rotary-positioned K/V."""
     key = (state.current_sigma, str(device), dtype)
     runtime = state.nag_runtime
-    if runtime is not None and runtime.cache_key == key and block_index in runtime.kv_cache:
-        return runtime.kv_cache[block_index]
-    hidden, rope = negative_text_inputs(state, cfg, block_index, device, dtype)
+    entry = (cfg.segment_for(options)[0], block_index)
+    if runtime is not None and runtime.cache_key == key and entry in runtime.kv_cache:
+        return runtime.kv_cache[entry]
+    hidden, rope = negative_text_inputs(state, cfg, block_index, device, dtype, options)
     runtime = state.nag_runtime
     if key != runtime.cache_key:
         with persistent_allocations():
@@ -162,7 +193,7 @@ def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, hea
         block.attn(hidden, rope_freqs=rope, transformer_options={"optimized_attention_override": capture})
     if len(captured) != 1:
         raise RuntimeError("native H3 attention did not expose exactly one negative K/V pair")
-    runtime.kv_cache[block_index] = captured[0]
+    runtime.kv_cache[entry] = captured[0]
     return captured[0]
 
 
@@ -186,7 +217,7 @@ def apply_nag(state, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: tor
         return out
     heads, head_dim = int(q.shape[1]), int(q.shape[-1])
     k_neg, v_neg = negative_text_kv(state, cfg, state.block_index, heads=heads, head_dim=head_dim,
-                                    device=q.device, dtype=q.dtype)
+                                    device=q.device, dtype=q.dtype, options=transformer_options)
     positive = out if skip_output_reshape else out.reshape(1, q.shape[2], heads, head_dim).transpose(1, 2)
     negative = None
     if cfg.mode == "faithful_selective":
