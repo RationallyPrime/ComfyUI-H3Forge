@@ -221,6 +221,70 @@ def make_h3_block_patch(block, i, patch):
 
 
 @pytest.mark.parametrize("sol_first", [True, False])
+def test_legacy_sol_keeps_exact_prefix_and_rejects_full_dense_fallback(monkeypatch, sol_first):
+    nodes = _import_nodes(monkeypatch)
+    s = state_for()
+    layout = s.layout
+    model = FakePatcher()
+    model.model = SimpleNamespace(diffusion_model=type("MiniMaxH3Model", (), {"blocks": [object()]})())
+    q, k, v = torch.randn(3, 1, 2, layout.seq_len, 8)
+    neg = tuple(torch.randn(1, 2, 4, 8) for _ in range(2))
+    monkeypatch.setattr(nag, "negative_text_kv", lambda *args, **kw: neg)
+    declined = False
+    sparse_calls, exact_rows = [], []
+    def make_override():
+        def override(func, q, k, v, heads, **kw):
+            assert kw["transformer_options"]["solattn_block"] == 0
+            if declined:
+                return func(q, k, v, heads, **kw)
+            sparse_calls.append(q.shape[2])
+            out = v.clone()
+            out[:, :, :3] = func(q[:, :, :3], k, v, heads, skip_reshape=True, skip_output_reshape=True)
+            return out
+        override.__qualname__ = "make_override.<locals>.override"
+        override.__module__ = "ComfyUI-SolAttn-H3.attention"
+        return override
+    def add_sol(m):
+        m = m.clone()
+        m.model_options.setdefault("transformer_options", {})["optimized_attention_override"] = make_override()
+        def stamp(args, extra):
+            args["transformer_options"]["solattn_block"] = 0
+            return extra["original_block"](args)
+        stamp.__qualname__ = "_make_stamp.<locals>.stamp"
+        stamp.__module__ = "ComfyUI-SolAttn-H3.nodes"
+        m.set_model_patch_replace(stamp, "dit", "double_block", 0)
+        return m
+    m = add_sol(model) if sol_first else model
+    m, = nodes.H3ForgeFETA().patch(m, 4, 1.3, 0, 0)
+    m, = nodes.H3ForgeNAG().patch(m, [[torch.zeros(1, 4, 16), {}]], "lite", 3, 2.5, .15, .7, 0, 0, 1, 0, True)
+    if not sol_first:
+        m = add_sol(m)
+    opts = {**m.model_options["transformer_options"], "sigmas": torch.tensor([.8])}
+    def dense(q, k, v, heads, **kwargs):
+        exact_rows.append(q.shape[2])
+        assert q.shape[2] == 3
+        return torch.zeros_like(q)
+    def forward(x, t, ctx, options, **kw):
+        def native(args):
+            to = args["transformer_options"]
+            return to["optimized_attention_override"](dense, q, k, v, 2, skip_reshape=True,
+                                                      skip_output_reshape=True, transformer_options=to)
+        return options["patches_replace"]["dit"]["double_block", 0]({"transformer_options": options},
+                                                                    {"original_block": native})
+    wrapper = next(fn for kind, _, fn in m.wrappers if kind == "diffusion")
+    def run():
+        return wrapper(forward, None, None, None, opts, minimax_payload={"layout": layout})
+    out = run()
+    state = opts[nodes.STATE_GETTER]()
+    assert (state.sparse_calls, state.dense_calls, state.nag_calls, state.feta_calls) == (1, 0, 1, 1)
+    assert sparse_calls == [layout.seq_len] and exact_rows == [3]
+    assert not torch.equal(out[:, :, target_segments(layout).video_start:], v[:, :, target_segments(layout).video_start:])
+    declined = True
+    with pytest.raises(RuntimeError, match="SolAttnH3 declined packed attention"):
+        run()
+
+
+@pytest.mark.parametrize("sol_first", [True, False])
 @pytest.mark.parametrize("mode", ["lite", "faithful_selective"])
 @pytest.mark.parametrize("with_control", [False, True])
 def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_first, mode, with_control):
