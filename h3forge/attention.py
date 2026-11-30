@@ -372,16 +372,15 @@ def _scale_video_output(state, out, gain, *, skip_output_reshape, owned=False):
     if state.layout is None:
         return out
     seg = target_segments(state.layout)
-    gain = gain.to(out.dtype)
     if not owned:
         out = out.clone()
     if skip_output_reshape:
         # BHSD output
-        out[:, :, seg.video_start:seg.video_stop, :].mul_(gain)
+        video_rows = out[:, :, seg.video_start:seg.video_stop, :]
     else:
         # B,S,H*D output expected by H3's Attention module.
-        out[:, seg.video_start:seg.video_stop, :].mul_(gain)
-    state.feta_calls += 1
+        video_rows = out[:, seg.video_start:seg.video_stop, :]
+    state.apply_feta_gain(video_rows, gain)
     return out
 
 

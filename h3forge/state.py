@@ -5,6 +5,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
+import torch
+
 
 def sigma_window(model, start_percent, end_percent):
     if not 0 <= start_percent <= end_percent <= 1:
@@ -55,7 +57,6 @@ class AttentionPolicy:
     bridge_stride: int = 40
     first_dense_layers: int = 2
     first_dense_fraction: float = 0.15
-    strict: bool = False
     feta_enabled: bool = False
     feta_strength: float = 2.0
     feta_max_gain: float = 1.15
@@ -98,11 +99,28 @@ class RuntimeState:
     dense_calls: int = 0
     sparse_calls: int = 0
     feta_calls: int = 0
+    feta_gain_totals: dict[torch.device, torch.Tensor] = field(default_factory=dict)
     nag_calls: int = 0
     declines: dict[str, int] = field(default_factory=dict)
 
     def note_decline(self, reason: str) -> None:
         self.declines[reason] = self.declines.get(reason, 0) + 1
+
+    def apply_feta_gain(self, video_rows, gain):
+        applied = gain.to(video_rows.dtype)
+        video_rows.mul_(applied)
+        self.feta_calls += 1
+        if not self.in_run:
+            return
+        totals = self.feta_gain_totals.get(applied.device)
+        if totals is None:
+            # Sum, maximum, and count above one survive the block recorder.
+            with persistent_allocations():
+                totals = torch.zeros(3, device=applied.device, dtype=torch.float32)
+            self.feta_gain_totals[applied.device] = totals
+        totals[0].add_(applied)
+        torch.maximum(totals[1], applied, out=totals[1])
+        totals[2].add_(applied > 1)
 
     def begin_run(self) -> None:
         self.in_run = True
@@ -123,13 +141,14 @@ class RuntimeState:
         self.dense_calls = 0
         self.sparse_calls = 0
         self.feta_calls = 0
+        self.feta_gain_totals.clear()
         self.nag_calls = 0
         self.mask_hits = 0
         self.mask_misses = 0
         self.mask_evictions = 0
         self.declines.clear()
 
-    def stats(self) -> str:
+    def stats(self, *, include_gains=True) -> str:
         bits = [f"sparse={self.sparse_calls}", f"dense={self.dense_calls}", f"feta={self.feta_calls}"]
         if self.nag_calls:
             bits.append(f"nag={self.nag_calls}")
@@ -137,6 +156,14 @@ class RuntimeState:
             bits.append(f"masks=hit:{self.mask_hits},miss:{self.mask_misses},evict:{self.mask_evictions}")
         if self.declines:
             bits.append("declines=" + ",".join(f"{k}:{v}" for k, v in sorted(self.declines.items())))
+        if include_gains and self.feta_gain_totals:
+            # Read the three scalars once per device, after a completed run.
+            totals = [t.tolist() for t in self.feta_gain_totals.values()]
+            mean = sum(s for s, _, _ in totals) / self.feta_calls
+            peak = max(m for _, m, _ in totals)
+            amplified = int(sum(n for _, _, n in totals))
+            bits.extend((f"feta_gain_mean={mean:.6f}", f"feta_gain_max={peak:.6f}",
+                         f"feta_gain_gt1={amplified}/{self.feta_calls}"))
         return " ".join(bits)
 
 
