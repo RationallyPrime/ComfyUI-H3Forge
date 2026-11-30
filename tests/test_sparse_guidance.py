@@ -16,7 +16,7 @@ from test_nag import _make_state
 
 
 def state_for(mode="lite", frames=5):
-    state = RuntimeState(AttentionPolicy(strict=False, first_dense_layers=0, first_dense_fraction=0,
+    state = RuntimeState(AttentionPolicy(first_dense_layers=0, first_dense_fraction=0,
                                          feta_enabled=True, feta_first_layer=0, feta_last_layer=49,
                                          feta_strength=4, feta_max_gain=1.3))
     state.layout = PackedLayout(3, frames, 4, 4, 3, refs=[{"kind": "audio", "ref_audio_t": 2}])
@@ -63,8 +63,9 @@ def test_flex_features_compose_and_keep_nonvideo_rows(monkeypatch, mode, flat):
     for flags in ((True, False), (False, True), (True, True)):
         assert torch.equal(base[:, :, :start], results[flags][:, :, :start])
         assert not torch.equal(base[:, :, start:], results[flags][:, :, start:])
-    gain = att.feta_gain(state, q, k).to(q.dtype)
-    assert torch.equal(results[True, True][:, :, start:], results[True, False][:, :, start:] * gain)
+    gain = att.feta_raw_gain(state, q, k).clamp(1, state.policy.feta_max_gain)
+    expected = (results[True, False][:, :, start:].float() * gain).to(q.dtype)
+    assert torch.equal(results[True, True][:, :, start:], expected)
 
 
 @pytest.mark.parametrize("disabled", ["zero", "outside", "unconditional"])
@@ -98,16 +99,39 @@ def test_feta_estimator_against_same_site_reference(frames, monkeypatch):
         return einsum(eq, queries, keys)
     einsum = torch.einsum
     monkeypatch.setattr(torch, "einsum", check_size)
-    got = att.feta_gain(state, q, k)
+    got = att.feta_raw_gain(state, q, k)
     start = target_segments(state.layout).video_start
     qv, kv = (x[:, :, start:].reshape(1, 2, frames, 4, 8).transpose(2, 3) for x in (q, k))
     prob = (qv @ kv.transpose(-2, -1) / 8**.5).softmax(-1)
     query_rows = torch.linspace(0, frames-1, min(frames, 32)).round().long()
     expected = (1-prob.diagonal(dim1=-2, dim2=-1)[..., query_rows]).mean() * (frames+4)/(frames-1)
-    torch.testing.assert_close(got, expected.clamp(1, 1.3))
+    torch.testing.assert_close(got, expected)
     q[:, :, :start] = float("nan")
     k[:, :, :start] = float("nan")
-    torch.testing.assert_close(att.feta_gain(state, q, k), got)
+    torch.testing.assert_close(att.feta_raw_gain(state, q, k), got)
+
+
+@pytest.mark.parametrize("frames", [12, 32, 67])
+def test_automatic_feta_uses_the_current_window_length(frames):
+    policy = AttentionPolicy(feta_enabled=True)
+    samples = torch.zeros(1, 1, frames, 1, 8)  # Uniform attention across key frames.
+    auto = att.sampled_feta_raw_gain(policy, samples, samples)
+    torch.testing.assert_close(auto, torch.tensor(1.25))
+    policy.feta_strength = 2
+    fixed = att.sampled_feta_raw_gain(policy, samples, samples)
+    torch.testing.assert_close(fixed, torch.tensor(1 + 2/frames))
+
+
+def test_automatic_feta_preserves_video_when_attention_stays_in_frame():
+    s = state_for()
+    s.policy.feta_strength = -1
+    samples = (torch.eye(8) * 20).reshape(1, 1, 8, 1, 8)
+    raw = att.sampled_feta_raw_gain(s.policy, samples, samples)
+    assert raw < 1
+    rows = torch.randn(8, 4, dtype=torch.bfloat16)
+    original = rows.clone()
+    s.apply_feta_gain(rows, raw)
+    assert torch.equal(rows, original)
 
 
 def test_equal_length_negative_reuses_blockmask(monkeypatch):
@@ -127,6 +151,68 @@ def test_window_uses_model_schedule_and_validates_order():
     assert sigma_window(model, 0, 1) is None
     with pytest.raises(ValueError, match="start_percent"):
         sigma_window(model, .7, .1)
+
+
+def test_run_reports_raw_and_applied_feta_gains_and_releases_them(monkeypatch, capsys):
+    nodes = _import_nodes(monkeypatch)
+    s = state_for()
+    s.policy.feta_max_gain = 1.125
+    sample = nodes._run_wrapper(s)
+    def render(*raw):
+        s.sparse_calls = len(raw) or 1
+        for value in raw:
+            rows = torch.tensor([1., 1.875, 2.], dtype=torch.bfloat16)
+            expected = (rows.float() * min(max(1, value), s.policy.feta_max_gain)).to(rows.dtype)
+            s.apply_feta_gain(rows, torch.tensor(value))
+            assert torch.equal(rows, expected)
+    sample(render, .75, 1.003, 1.25)
+    log = capsys.readouterr().out
+    assert "feta=3" in log and "feta_gain_mean=1.042667 feta_gain_max=1.125000 feta_gain_gt1=2/3" in log
+    assert "feta_raw_mean=1.001000 feta_raw_min=0.750000 feta_raw_max=1.250000" in log
+    assert not s.feta_gain_totals
+    sample(render)
+    log = capsys.readouterr().out
+    assert "feta=0" in log and "feta_gain_" not in log
+    def aborted():
+        render(1.125)
+        raise ValueError("sampling interrupted")
+    with pytest.raises(ValueError, match="sampling interrupted"):
+        sample(aborted)
+    assert not s.feta_gain_totals and "feta_gain_" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA BF16 arithmetic"))])
+def test_feta_rounds_the_product_once(device):
+    s = state_for()
+    raw = torch.tensor(1.003, device=device)
+    rows = torch.tensor([1., 1.875, 2.], dtype=torch.bfloat16, device=device)
+    assert raw.to(rows.dtype).item() == 1
+    expected = (rows.float() * raw).to(rows.dtype)
+    assert not torch.equal(rows, expected)
+    s.apply_feta_gain(rows, raw)
+    assert torch.equal(rows, expected)
+
+
+@pytest.mark.parametrize("node_name, schedule_attr", [("H3ForgeAttention", "feta_window"), ("H3ForgeNAG", "window")])
+def test_legacy_strict_slot_is_hidden_and_optional(monkeypatch, node_name, schedule_attr):
+    nodes = _import_nodes(monkeypatch)
+    node = getattr(nodes, node_name)()
+    inputs = node.INPUT_TYPES()
+    assert "strict" not in inputs["required"]
+    assert list(inputs["optional"]) == ["strict", "start_percent", "end_percent"]
+    assert inputs["optional"]["strict"][1]["hidden"]
+    model = FakePatcher()
+    model.model = SimpleNamespace(diffusion_model=type("MiniMaxH3Model", (), {"blocks": []})())
+    model.get_model_object = lambda name: SimpleNamespace(percent_to_sigma=lambda p: 1-p)
+    args = {name: spec[1]["default"] for name, spec in inputs["required"].items() if len(spec) > 1}
+    if "negative" in inputs["required"]:
+        args["negative"] = [[torch.ones(1, 3, 16), {}]]
+    for legacy in ({}, {"strict": False}, {"strict": True}):
+        patched, = node.patch(model, **args, **legacy, start_percent=.25, end_percent=.75)
+        opts = patched.model_options["transformer_options"]
+        config = opts[nodes.POLICY_KEY if node_name == "H3ForgeAttention" else nodes.NAG_KEY]
+        assert getattr(config, schedule_attr) == (.25, .75)
 
 
 def test_negative_cache_allocations_leave_the_block_recorder(monkeypatch):
@@ -185,6 +271,67 @@ def test_cuda_flex_dispatch_noop_and_both_nag_modes(monkeypatch):
         assert not torch.equal(out[:, :, start:], baseline[:, :, start:])
     assert (s.sparse_calls, s.dense_calls, s.nag_calls, s.feta_calls) == (4, 0, 2, 2)
     assert len(s.mask_cache) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Flex and native comfy-kitchen Sol")
+@torch.inference_mode()
+def test_cuda_sol_and_flex_lite_delta_on_identical_projected_tokens(monkeypatch):
+    core = pytest.importorskip("comfy_extras.nodes_sparse_attention")
+    device, dtype = torch.device("cuda:0"), torch.bfloat16
+    if not core.ck.sol_attn_is_available(device):
+        pytest.skip("no native Sol kernel for this GPU")
+    # Cross the real 4096-row Sol producer boundary in the target video.
+    s = state_for()
+    s.layout = PackedLayout(19, 17, 32, 32, 7, refs=[{"kind": "audio", "ref_audio_t": 3}])
+    s.policy.feta_enabled = False
+    s.nag.audio_strength = .5
+    s.nag.tau = 1.1
+    n, heads, dim = s.layout.seq_len, 2, 128
+    gen = torch.Generator(device=device).manual_seed(4102)
+    packed = torch.randn((n, 3*heads*dim), generator=gen, device=device, dtype=dtype)
+    neg_kv = tuple(torch.randn((1, heads, 11, dim), generator=gen, device=device, dtype=dtype) for _ in range(2))
+    for module in (nag, sol):
+        monkeypatch.setattr(module, "negative_text_kv", lambda *args, **kwargs: neg_kv)
+    norm = SimpleNamespace(weight=torch.linspace(.5, 1.5, dim, device=device, dtype=dtype), eps=1.e-5)
+    a = SimpleNamespace(heads=heads, head_dim=dim, qkv_proj=lambda x: x, out_proj=lambda x: x, q_norm=norm, k_norm=norm)
+    s.blocks = {s.block_index: SimpleNamespace(attn=a)}
+    phase = torch.randn((1, n, 1, 32), device=device, generator=gen)
+    c, sn = phase.cos(), phase.sin()
+    rope = torch.stack((c, -sn, sn, c), dim=-1).unflatten(-1, (2, 2)).to(dtype)
+    raw = packed.view(n, 3, heads, dim)
+    q, k = (raw[:, j].unsqueeze(0).clone(memory_format=torch.contiguous_format) for j in (0, 1))
+    core.ck.rms_rope_split_half_(q, k, rope, norm.weight, norm.weight, epsilon=norm.eps, rot_dim=64)
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), raw[:, 2].transpose(0, 1).unsqueeze(0)
+    patch = core.SparseAttnPatch(tau=1.3, topk_ratio=0., vsa=False, sigma_start=1., sigma_end=0.,
+                                 min_tokens=0, dense_blocks=set(), sink_conditioning="exact_kv_and_rows",
+                                 extra_tokens=0, verbose=False)
+    opts = {"minimax_h3_layout": s.layout}
+
+    def observe(module, name):
+        original, outputs = getattr(module, name), []
+        def capture(*args, **kwargs):
+            result = original(*args, **kwargs)
+            outputs.append(result.clone())
+            return result
+        monkeypatch.setattr(module, name, capture)
+        return outputs
+
+    flex_base, sol_base = observe(att, "_run_flex"), observe(core, "h3_sparse_attention")
+    flex_deltas, sol_deltas = observe(nag, "lite_delta"), observe(sol, "lite_delta")
+    flex_out = att.make_attention_override(s)(forbidden, q, k, v, heads, skip_reshape=True, skip_output_reshape=True)
+    sol_out = sol.guided_sol(s, patch, packed, rope, opts, nag=True, feta=False)
+    delta = torch.cat(flex_deltas, dim=2)
+    torch.testing.assert_close(torch.cat(sol_deltas, dim=2), delta, rtol=.008, atol=.001)
+    assert delta.abs().max() > .01 and len(flex_base) == len(sol_base) == 1
+    seg = target_segments(s.layout)
+    for base, output, chunks in ((flex_base[0], flex_out, flex_deltas),
+                                 (sol_base[0].transpose(0, 1)[None], sol_out.view(n, heads, dim).transpose(0, 1)[None], sol_deltas)):
+        expected = base.clone()
+        corrections = torch.cat(chunks, dim=2)
+        audio = seg.audio_stop - seg.audio_start
+        expected[:, :, seg.audio_start:seg.audio_stop].add_(corrections[:, :, :audio], alpha=s.nag.audio_strength)
+        expected[:, :, seg.video_start:seg.video_stop].add_(corrections[:, :, audio:], alpha=s.nag.video_strength)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 def install_sol_mock(monkeypatch, name="comfy_extras.nodes_sparse_attention"):
@@ -315,7 +462,7 @@ def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_f
     def run(use_nag, use_feta, sigma=.8):
         m = sparse(model) if sol_first else model
         if use_nag:
-            m, = nodes.H3ForgeNAG().patch(m, [[negative[None], {}]], mode, 3, 2.5, .15, .7, 0, 0, 1, 0, True)
+            m, = nodes.H3ForgeNAG().patch(m, [[negative[None], {}]], mode, 3, 1.1, .15, .7, 0, 0, 1, 0, True)
         if use_feta:
             m, = nodes.H3ForgeFETA().patch(m, 4, 1.3, 0, 0)
             m.model_options["transformer_options"][nodes.FETA_KEY]["feta_window"] = (.7, 1.)
@@ -351,4 +498,14 @@ def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_f
         result = run(*feature)
         assert torch.equal(result[:start], baseline[:start])
         assert not torch.equal(result[start:], baseline[start:])
+        if mode == "faithful_selective" and feature == (True, False):
+            # Independent full-width reference for the native Sol [rows, heads, channels] result.
+            pos = baseline[start:] / 2  # undo the toy block's output projection
+            suffix_v = (h[start:] @ w).view(-1, 3, 2, 8)[:, 2]
+            neg = (suffix_v + neg_kv[:, 2].mean(0)).flatten(1)
+            extrapolated = 3 * pos - 2 * neg
+            factor = (1.1 * pos.norm(p=1, dim=1, keepdim=True) / extrapolated.norm(p=1, dim=1, keepdim=True))
+            assert (factor < 1).any()
+            expected = .85 * pos + .15 * extrapolated * factor.clamp(max=1)
+            torch.testing.assert_close(result[start:], 2 * expected)
         assert torch.equal(run(*feature, sigma=.4), baseline)

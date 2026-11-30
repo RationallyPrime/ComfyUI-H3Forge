@@ -35,7 +35,7 @@ def _make_state(**config_overrides):
     state.current_sigma = 1.0
     config = dict(negative_context=torch.randn(1, 4, CHANNELS), mode="lite", scale=3.0,
                   tau=2.5, alpha=0.15, sigma_end=0.70, first_block=0, last_block=10,
-                  video_strength=1.0, audio_strength=0.5, strict=True)
+                  video_strength=1.0, audio_strength=0.5)
     config.update(config_overrides)
     state.nag = NAGConfig(**config)
     core = native_h3()
@@ -89,6 +89,22 @@ def test_nag_combine_alpha_blends_back_toward_positive():
     assert torch.allclose(half, 0.5 * full + 0.5 * z_pos, atol=1e-5)
 
 
+def test_nag_cap_spans_heads_but_never_tokens():
+    # BHSD. Token 0 has an outlier head but its total L1 is under budget
+    # (13 <= 20). Token 1 is over budget (8 > 4): both heads scale by 1/2.
+    pos = torch.tensor([[[[1.], [1.]], [[9.], [1.]]]])
+    neg = torch.tensor([[[[-2.], [-5.]], [[9.], [1.]]]])
+    expected = torch.tensor([[[[4.], [3.5]], [[9.], [.5]]]])
+    torch.testing.assert_close(nag_combine(pos, neg, 2, 2, 1), expected, rtol=0, atol=0)
+    torch.testing.assert_close(nag_combine(pos, neg, 2, 2, .25), .75 * pos + .25 * expected)
+
+
+def test_zero_positive_token_has_zero_guidance_budget():
+    pos = torch.zeros(1, 2, 3, 8)
+    for neg in (pos, torch.ones_like(pos)):
+        assert torch.equal(nag_combine(pos, neg, 3, 2.5, 1), pos)
+
+
 def test_nag_combine_preserves_dtype():
     z_pos = torch.randn(1, 2, 4, 8, dtype=torch.bfloat16)
     z_neg = torch.randn(1, 2, 4, 8, dtype=torch.bfloat16)
@@ -99,11 +115,11 @@ def test_nag_combine_preserves_dtype():
 def test_apply_nag_touches_only_target_rows(mode):
     state = _make_state(mode=mode)
     q, k, v = _qkv(state.layout)
-    out = torch.zeros(1, HEADS, state.layout.seq_len, HEAD_DIM)
+    out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
     result = apply_nag(state, q, k, v, out, skip_output_reshape=True, packed_attention=_reference_attention)
-    assert torch.count_nonzero(result[:, :, :3]) == 0
-    assert torch.count_nonzero(result[:, :, 3:7]) > 0
-    assert torch.count_nonzero(result[:, :, 7:]) > 0
+    assert torch.equal(result[:, :, :3], out[:, :, :3])
+    assert not torch.equal(result[:, :, 3:7], out[:, :, 3:7])
+    assert not torch.equal(result[:, :, 7:], out[:, :, 7:])
     assert state.nag_calls == 1
 
 

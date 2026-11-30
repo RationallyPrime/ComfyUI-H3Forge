@@ -35,7 +35,6 @@ class NAGConfig:
     last_block: int = 28
     video_strength: float = 1.0
     audio_strength: float = 0.5
-    strict: bool = False
     window: tuple[float, float] | None = None
 
     def __post_init__(self):
@@ -64,17 +63,18 @@ class NAGRuntime:
 
 
 def nag_combine(z_pos: torch.Tensor, z_neg: torch.Tensor, scale: float, tau: float, alpha: float) -> torch.Tensor:
-    """Normalized Attention Guidance on attention features (arXiv NAG formulation).
+    """Guide BHSD attention features with one L1 cap per token.
 
-    guided = pos*scale - neg*(scale-1), L1-renormalized against pos with cap tau,
-    then alpha-blended back toward pos.
+    Reducing over heads and channels is equivalent to concatenating the heads
+    before applying the cap in the Wan/joint NAG reference processors.
     """
     dtype = z_pos.dtype
     pos = z_pos.float()
     guided = pos * scale - z_neg.float() * (scale - 1.0)
-    norm_pos = pos.abs().sum(dim=-1, keepdim=True).clamp_min(1e-6)
-    ratio = guided.abs().sum(dim=-1, keepdim=True) / norm_pos
-    guided = guided * (torch.clamp(ratio, max=tau) / ratio.clamp_min(1e-6))
+    norm_pos = pos.abs().sum(dim=(1, 3), keepdim=True)
+    norm_guided = guided.abs().sum(dim=(1, 3), keepdim=True)
+    multiplier = (tau * norm_pos / norm_guided.clamp_min(torch.finfo(guided.dtype).tiny)).clamp(max=1.0)
+    guided = guided * multiplier
     return (guided * alpha + pos * (1.0 - alpha)).to(dtype)
 
 

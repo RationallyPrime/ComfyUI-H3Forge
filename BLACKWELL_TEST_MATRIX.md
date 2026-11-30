@@ -33,7 +33,7 @@ For each run record:
 ## Escalation order
 
 1. Prove B1 against B0.
-2. Prove A1 can complete with `strict=true`.
+2. Confirm A1 completes with the configured sparse blocks and dense warmup.
 3. Compare A1 quality and steady-state speed to B0.
 4. Prove F1 independently.
 5. Prove C1 independently at a length that actually invokes >1 window.
@@ -82,7 +82,7 @@ Use the same fixed-seed workflow as the runs above. All NAG runs use `BasicGuide
 | N-D | Shared-softmax NAG (`mode=faithful_selective`) | off/on | Compare denominator choice with the same attention topology |
 | N-E | Ordinary CFG | off | Cost/quality reference |
 
-Starting values: `nag_scale 3.0`, `nag_tau 2.5`, `nag_alpha 0.15`, `nag_sigma_end 0.70`, blocks `8–28`, `video_strength 1.0`, `audio_strength 0.5`, `strict true`. Find stable tau/alpha first, then tune only the scale.
+Use `nag_scale 3.0`, `nag_tau 2.5`, `nag_alpha 0.15`, `nag_sigma_end 0.70`, blocks `8–28`, `video_strength 1.0` and `audio_strength 0.5` as starting values. Find stable tau/alpha first, then tune only the scale.
 
 Negative prompts should separately test:
 

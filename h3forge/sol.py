@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .attention import feta_samples, sampled_feta_gain
+from .attention import feta_samples, sampled_feta_raw_gain
 from .layout import target_segments
 from .nag import NAG_CHUNK, lite_delta, nag_combine, negative_text_inputs, negative_text_kv, text_segment
 
@@ -139,8 +139,9 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
             if strength:
                 for i in range(lo, hi, NAG_CHUNK):
                     j = min(i + NAG_CHUNK, hi)
-                    pos = out[i:j]
-                    delta = nag_combine(pos, neg[i+shift:j+shift], cfg.scale, cfg.tau, cfg.alpha) - pos
+                    pos = out[i:j].transpose(0, 1).unsqueeze(0)
+                    neg_rows = neg[i+shift:j+shift].transpose(0, 1).unsqueeze(0)
+                    delta = nag_combine(pos, neg_rows, cfg.scale, cfg.tau, cfg.alpha) - pos
                     pos.add_(delta, alpha=strength)
     for i, j, strength, delta in deltas:
         out[i:j].add_(delta, alpha=strength)
@@ -149,7 +150,6 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
     if feta:
         def sample(chunks):
             return torch.cat(chunks).view(*rows.shape, head_ids.numel(), dim).permute(2, 0, 1, 3).unsqueeze(0)
-        gain = sampled_feta_gain(state.policy, sample(q_samples), sample(k_samples))
-        out[seg.video_start:seg.video_stop].mul_(gain.to(out.dtype))
-        state.feta_calls += 1
+        gain = sampled_feta_raw_gain(state.policy, sample(q_samples), sample(k_samples))
+        state.apply_feta_gain(out[seg.video_start:seg.video_stop], gain)
     return attn.out_proj(out.flatten(1))

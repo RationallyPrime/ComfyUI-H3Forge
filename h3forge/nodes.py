@@ -125,6 +125,12 @@ def _schedule_inputs():
             for key, value in (("start_percent", 0.0), ("end_percent", 1.0))}
 
 
+def _legacy_strict_and_schedule():
+    # Older workflows serialize widget values by position. Keep this hidden
+    # Boolean before the two percentages; API prompts may omit it.
+    return {"strict": ("BOOLEAN", {"default": False, "hidden": True}), **_schedule_inputs()}
+
+
 class H3ForgeAttention:
     @classmethod
     def INPUT_TYPES(cls):
@@ -137,12 +143,14 @@ class H3ForgeAttention:
             "first_dense_layers": ("INT", {"default": 2, "min": 0, "max": 50}),
             "first_dense_fraction": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01}),
             "feta_enabled": ("BOOLEAN", {"default": False}),
-            "feta_strength": ("FLOAT", {"default": 2.0, "min": 0.0, "max": 16.0, "step": 0.05}),
+            "feta_strength": ("FLOAT", {"default": AttentionPolicy.feta_strength, "min": -1.0, "max": 16.0,
+                                        "step": 0.05, "tooltip": "Negative selects automatic H3 weighting for the "
+                                        "current latent frame count. Zero disables FETA. Positive values set a fixed "
+                                        "Enhance-A-Video weight."}),
             "feta_max_gain": ("FLOAT", {"default": 1.15, "min": 1.0, "max": 2.0, "step": 0.01}),
             "feta_first_layer": ("INT", {"default": 6, "min": 0, "max": 49}),
             "feta_last_layer": ("INT", {"default": 42, "min": 0, "max": 49}),
-            "strict": ("BOOLEAN", {"default": False}),
-        }, "optional": _schedule_inputs()}
+        }, "optional": _legacy_strict_and_schedule()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
@@ -151,13 +159,13 @@ class H3ForgeAttention:
 
     def patch(self, model, mode, temporal_window, spatial_radius, bridge_stride,
               first_dense_layers, first_dense_fraction, feta_enabled, feta_strength,
-              feta_max_gain, feta_first_layer, feta_last_layer, strict, start_percent=0.0, end_percent=1.0):
+              feta_max_gain, feta_first_layer, feta_last_layer, strict=None, start_percent=0.0, end_percent=1.0):
         diffusion = _require_h3(model)
         try:
             policy = AttentionPolicy(
                 mode=mode, temporal_window=temporal_window, spatial_radius=spatial_radius,
                 bridge_stride=bridge_stride, first_dense_layers=first_dense_layers,
-                first_dense_fraction=first_dense_fraction, strict=strict,
+                first_dense_fraction=first_dense_fraction,
                 feta_enabled=feta_enabled, feta_strength=feta_strength,
                 feta_max_gain=feta_max_gain, feta_first_layer=feta_first_layer,
                 feta_last_layer=feta_last_layer,
@@ -193,7 +201,7 @@ class H3ForgeFETA:
                 "transformer_options", {}):
             return (model,)
         patched, opts = _acquire_runtime(model, diffusion)
-        opts[FETA_KEY] = dict(feta_enabled=feta_weight > 0, feta_strength=feta_weight, feta_max_gain=feta_max_gain,
+        opts[FETA_KEY] = dict(feta_enabled=feta_weight != 0, feta_strength=feta_weight, feta_max_gain=feta_max_gain,
                               feta_first_layer=feta_first_layer, feta_last_layer=feta_last_layer, feta_window=window)
         return (patched,)
 
@@ -206,29 +214,28 @@ class H3ForgeNAG:
             "negative": ("CONDITIONING",),
             "mode": (list(NAG_MODES), {"default": "lite"}),
             "nag_scale": ("FLOAT", {"default": 3.0, "min": 1.0, "max": 20.0, "step": 0.1}),
-            "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.1}),
+            "nag_tau": ("FLOAT", {"default": 2.5, "min": 1.0, "max": 10.0, "step": 0.1,
+                                  "tooltip": "Maximum guided-to-positive L1 norm ratio per target token, across all heads."}),
             "nag_alpha": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01}),
             "nag_sigma_end": ("FLOAT", {"default": 0.70, "min": 0.0, "max": 1.0, "step": 0.01}),
             "first_block": ("INT", {"default": 8, "min": 0, "max": 49}),
             "last_block": ("INT", {"default": 28, "min": 0, "max": 49}),
             "video_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
             "audio_strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 2.0, "step": 0.05}),
-            "strict": ("BOOLEAN", {"default": False}),
-        }, "optional": _schedule_inputs()}
+        }, "optional": _legacy_strict_and_schedule()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "model_patches/guidance"
     EXPERIMENTAL = True
     DESCRIPTION = (
-        "Experimental H3 NAG-Lite: restores negative-prompt control on the guidance-distilled H3 "
-        "checkpoints at CFG 1 by guiding only the negative-text sidecar contribution to target "
-        "audio/video attention rows. Not a faithful dual-branch NAG; see the README for the "
-        "documented approximations."
+        "Experimental negative-prompt guidance on target H3 video and audio at CFG 1. Lite guides "
+        "the text contribution. Faithful selective evaluates a second packed attention on selected "
+        "blocks. Both apply one L1 cap per target token across all heads."
     )
 
     def patch(self, model, negative, mode, nag_scale, nag_tau, nag_alpha, nag_sigma_end,
-              first_block, last_block, video_strength, audio_strength, strict, start_percent=0.0, end_percent=1.0):
+              first_block, last_block, video_strength, audio_strength, strict=None, start_percent=0.0, end_percent=1.0):
         diffusion = _require_h3(model)
         if len(negative) != 1:
             raise ValueError(f"{LOG} NAG expects exactly one negative conditioning entry, got {len(negative)}")
@@ -237,7 +244,7 @@ class H3ForgeNAG:
                 negative_context=negative[0][0], mode=mode, scale=nag_scale, tau=nag_tau,
                 alpha=nag_alpha, sigma_end=nag_sigma_end, first_block=first_block,
                 last_block=last_block, video_strength=video_strength,
-                audio_strength=audio_strength, strict=strict,
+                audio_strength=audio_strength,
                 window=sigma_window(model, start_percent, end_percent),
             )
         except ValueError as exc:
@@ -337,17 +344,23 @@ class _BlockStamp:
 def _run_wrapper(state):
     def wrapper(executor, *args, **kwargs):
         state.begin_run()
+        completed = False
         try:
-            return executor(*args, **kwargs)
+            result = executor(*args, **kwargs)
+            completed = True
+            return result
         finally:
             # Free the NAG sidecar K/V cache when sampling ends; holding it
             # until the next H3Forge run would pin its VRAM through decoding.
             state.nag_runtime = None
             state.feta_sample_cache = None
             state.in_run = False
-            prune_run_caches(state)
-            if state.sparse_calls or state.dense_calls:
-                print(f"{LOG} {state.stats()}", flush=True)
+            try:
+                prune_run_caches(state)
+                if state.sparse_calls or state.dense_calls:
+                    print(f"{LOG} {state.stats(include_gains=completed)}", flush=True)
+            finally:
+                state.feta_gain_totals.clear()
     return wrapper
 
 
@@ -383,16 +396,11 @@ def _forward_wrapper(state, configured_options=None):
         payload = kwargs.get("minimax_payload") or {}
         layout = payload.get("layout")
         if layout is None:
-            try:
-                from comfy.ldm.minimax.model import PackedLayout
-                model = executor.class_obj
-                padded_h, padded_w = padded_spatial_shape(x[0].shape[3], x[0].shape[4], model.patch_size)
-                layout = PackedLayout(context.shape[1], x[0].shape[2], padded_h, padded_w, x[1].shape[-1],
-                                      keyframes=payload.get("keyframes"), refs=payload.get("refs"))
-            except Exception as exc:
-                if state.policy.strict or state.policy.mode == "flex_sliding" or state.policy.feta_enabled or state.nag:
-                    raise
-                state.note_decline(f"layout-error:{type(exc).__name__}")
+            from comfy.ldm.minimax.model import PackedLayout
+            model = executor.class_obj
+            padded_h, padded_w = padded_spatial_shape(x[0].shape[3], x[0].shape[4], model.patch_size)
+            layout = PackedLayout(context.shape[1], x[0].shape[2], padded_h, padded_w, x[1].shape[-1],
+                                  keyframes=payload.get("keyframes"), refs=payload.get("refs"))
         state.layout = layout
         if state.policy.mode == "flex_sliding":
             state.step_index, state.total_steps = resolve_step(transformer_options, sigma=state.current_sigma)

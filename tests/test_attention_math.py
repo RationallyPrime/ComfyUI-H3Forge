@@ -13,7 +13,7 @@ from h3forge.attention import (
     _scale_video_output,
     _video_cumulative_time,
     _with_private_code,
-    feta_gain,
+    feta_raw_gain,
 )
 from h3forge.state import AttentionPolicy, RuntimeState
 
@@ -397,26 +397,26 @@ def _feta_state():
     return state
 
 
-def test_feta_gain_stays_a_device_tensor():
+def test_feta_raw_gain_stays_a_device_tensor():
     state = _feta_state()
     torch.manual_seed(0)
     q = torch.randn(1, 2, state.layout.seq_len, 8)
     k = torch.randn(1, 2, state.layout.seq_len, 8)
-    gain = feta_gain(state, q, k)
+    gain = feta_raw_gain(state, q, k)
     assert isinstance(gain, torch.Tensor)
     assert gain.ndim == 0
-    assert 1.0 <= float(gain) <= state.policy.feta_max_gain
+    assert torch.isfinite(gain) and gain >= 0
 
 
 def test_feta_gain_returns_none_outside_its_gates():
     state = _feta_state()
     q = torch.randn(1, 2, state.layout.seq_len, 8)
     state.block_index = None
-    assert feta_gain(state, q, q) is None
+    assert feta_raw_gain(state, q, q) is None
     state.block_index = 5
     state.policy.feta_first_layer = 10
     state.policy.feta_last_layer = 20
-    assert feta_gain(state, q, q) is None
+    assert feta_raw_gain(state, q, q) is None
 
 
 def test_feta_scales_only_target_video_rows():

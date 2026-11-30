@@ -388,8 +388,8 @@ def test_fusion_preserves_identical_predictions(dtype, total, window, overlap, v
         assert stream.dtype == dtype and torch.all(stream == value)
 
 
-def test_strict_sparse_contracts_raise_but_declared_dense_schedule_runs():
-    state = RuntimeState(AttentionPolicy(strict=True, first_dense_layers=2))
+def test_sparse_contracts_raise_but_declared_dense_schedule_runs():
+    state = RuntimeState(AttentionPolicy(first_dense_layers=2))
     state.block_index = 3
     state.layout = SimpleNamespace(seq_len=99)
     q = torch.zeros(1, 2, 5, 4)
