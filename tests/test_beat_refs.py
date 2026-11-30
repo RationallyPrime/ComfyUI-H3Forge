@@ -387,3 +387,17 @@ def test_missing_refs_follow_the_encoded_prompt_role(monkeypatch, beats, group, 
         with pytest.raises(ValueError, match="received 0"):
             forward(_executor(run), x, torch.tensor([1000]), context, options, minimax_payload=prepared)
         assert not calls
+
+
+def test_each_window_is_told_which_prompt_segment_it_carries(monkeypatch):
+    x, context, payload = _take(monkeypatch)
+    options, seen = _options(), []
+
+    def run(local_x, timestep, text, opts, **kwargs):
+        seen.append((int(text[0, 0, 0]) - 1, opts["h3forge_prompt_window"]))
+        return [torch.ones_like(local_x[0]), torch.ones_like(local_x[1])]
+
+    make_context_wrapper(ContextPolicy(25, 8, False))(
+        _executor(run), x, torch.tensor([1000]), context, options, minimax_payload=payload)
+    assert seen and all(window == (beat, 2) for beat, window in seen)
+    assert "h3forge_prompt_window" not in options

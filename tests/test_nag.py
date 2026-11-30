@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -247,3 +248,54 @@ def test_nag_config_validation():
         NAGConfig(negative_context=context, tau=0.5)
     with pytest.raises(ValueError, match="negative conditioning"):
         NAGConfig(negative_context=torch.zeros(2, 4, CHANNELS))
+
+
+@torch.no_grad()
+def test_each_window_is_guided_by_its_own_negative():
+    segments = (torch.randn(1, 4, CHANNELS), torch.randn(1, 6, CHANNELS), None)
+    state = _make_state(negative_context=segments[0], segments=segments)
+    q, k, v = _qkv(state.layout)
+    out = torch.zeros_like(q)
+
+    def run(window):
+        return apply_nag(state, q, k, v, out, skip_output_reshape=True,
+                         transformer_options={nag.PROMPT_WINDOW_KEY: (window, 3)})
+
+    first, second = run(0), run(1)
+    assert not torch.equal(first, second)
+    # Both segments stay cached within the sigma, and each reproduces its own result.
+    assert torch.equal(run(0), first) and torch.equal(run(1), second)
+    assert state.blocks[5].attn.qkv_proj.calls == 2
+    assert run(2) is out  # a segment without a negative runs unguided
+    for index, expected in enumerate((first, second)):
+        alone = _make_state(negative_context=segments[index])
+        assert torch.equal(apply_nag(alone, q, k, v, out, skip_output_reshape=True), expected)
+
+
+@pytest.mark.parametrize("options", [None, {nag.PROMPT_WINDOW_KEY: (0, 3)}])
+def test_a_segmented_negative_needs_matching_context_windows(options):
+    segments = (torch.randn(1, 4, CHANNELS), torch.randn(1, 4, CHANNELS))
+    state = _make_state(negative_context=segments[0], segments=segments)
+    q, k, v = _qkv(state.layout)
+    with pytest.raises(ValueError, match="2 prompt segments"):
+        apply_nag(state, q, k, v, torch.zeros_like(q), skip_output_reshape=True, transformer_options=options)
+
+
+@torch.no_grad()
+def test_a_caller_can_start_part_way_into_the_segments():
+    segments = (torch.randn(1, 4, CHANNELS), torch.randn(1, 6, CHANNELS), torch.randn(1, 5, CHANNELS))
+    state = _make_state(negative_context=segments[0], segments=segments)
+    q, k, v = _qkv(state.layout)
+    out = torch.zeros_like(q)
+
+    def run(first, window):
+        state.nag = replace(state.nag, first_segment=first)
+        options = {} if window is None else {nag.PROMPT_WINDOW_KEY: window}
+        return apply_nag(state, q, k, v, out, skip_output_reshape=True, transformer_options=options)
+
+    by_segment = [apply_nag(_make_state(negative_context=s), q, k, v, out, skip_output_reshape=True) for s in segments]
+    # Window 1 of a take that starts at segment 2 carries segment 3; a single sampling has no window.
+    assert torch.equal(run(1, (1, 2)), by_segment[2])
+    assert torch.equal(run(1, None), by_segment[1])
+    with pytest.raises(ValueError, match="starts at segment 3"):
+        run(2, (0, 2))

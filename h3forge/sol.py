@@ -69,10 +69,10 @@ def guided_sol(state, patch, h, rope, options, *, nag, feta):
     if nag:
         if lite:
             neg_kv = negative_text_kv(state, cfg, state.block_index, heads=heads, head_dim=dim,
-                                      device=h.device, dtype=h.dtype)
+                                      device=h.device, dtype=h.dtype, options=options)
             pos_kv = tuple(h.new_empty(1, heads, t1, dim) for _ in range(2))
         else:
-            neg_h, neg_rope = negative_text_inputs(state, cfg, state.block_index, h.device, h.dtype)
+            neg_h, neg_rope = negative_text_inputs(state, cfg, state.block_index, h.device, h.dtype, options)
 
     weights = tuple(cast_to(norm.weight, device=h.device) for norm in (attn.q_norm, attn.k_norm))
     offset = 0

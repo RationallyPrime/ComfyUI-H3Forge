@@ -9,6 +9,7 @@ import torch
 from .beat_refs import BEAT_REFS_KEY, beat_ref_keeps, filter_payload
 from .control import control_window
 from .layout import audio_range_for_video_window, audio_window_length, clone_window_layout, padded_spatial_shape
+from .nag import PROMPT_WINDOW_KEY
 from .prompt import segment_ranges
 from .state import require_eager_allocations, resolve_step
 
@@ -632,12 +633,14 @@ def make_context_wrapper(policy: ContextPolicy):
             sentinel = object()
             previous_layout = transformer_options.get("h3forge_active_layout", sentinel)
             transformer_options["h3forge_active_layout"] = local_layout
+            transformer_options[PROMPT_WINDOW_KEY] = (index, len(prompts))
             try:
                 with control_window(executor, video_x.shape, (v0, v1), timestep, transformer_options):
                     v_out, a_out = executor(local_x, timestep, local_context, transformer_options, **local_kwargs)
             except Exception as exc:
                 raise RuntimeError(f"{LOG} window [{v0},{v1}) prompt {index + 1} failed: {exc}") from exc
             finally:
+                transformer_options.pop(PROMPT_WINDOW_KEY, None)
                 if previous_layout is sentinel:
                     transformer_options.pop("h3forge_active_layout", None)
                 else:

@@ -188,6 +188,8 @@ Both modes apply one L1 multiplier per token before output projection, following
 
 **Remaining approximations:** the sidecar starts from the frozen refined embedding at every selected block rather than evolving through all earlier blocks. In `lite` mode its text attention has a separate softmax denominator. `faithful_selective` swaps the text in the full key stream and reuses the positive attention result; it preserves the configured backend and sparse visibility rule. This mode removes the denominator approximation, while retaining frozen sidecar states. It is a comparison mode, not an established quality ceiling.
 
+For a long take, wire a pipe prompt as the negative (one segment per positive segment) and each context window is guided by its own segment. The conditioning key `h3forge_nag_off` names segment indices (from 0) that run without guidance. `nodes.nag_from_segment(model, first)` lets a caller that samples part of a longer prompt list start at a later segment. A negative with a different segment count from the positive stops the run with an error.
+
 Knobs: start at `nag_scale 3.0` (not Wan's 11 — H3 is distilled, single-stream, and jointly generates speech and imagery, so aggressive attention extrapolation has more opportunities to damage identity, voice, or sync). Find stable `nag_tau`/`nag_alpha`, then leave them fixed and tune only the scale. `nag_sigma_end` stops NAG once sigma falls below it, saving compute in the late schedule. `first_block`/`last_block` select the DiT blocks; `video_strength`/`audio_strength` scale the injected delta per modality.
 
 The node composes with Forge Flex, native ComfyUI Sol and the standalone Forge FETA node. Generic ComfyUI-NAG has a separate implementation.
