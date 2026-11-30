@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from .layout import target_segments
+from .state import in_sigma_window
 
 LOG = "[H3Forge]"
 
@@ -19,6 +20,7 @@ LOG = "[H3Forge]"
 # share the packed softmax denominator (lite mode) — hence the name NAG-Lite,
 # not "the official NAG implementation for H3".
 NAG_MODES = ("lite", "faithful_selective")
+NAG_CHUNK = 1024
 
 
 @dataclass
@@ -34,6 +36,7 @@ class NAGConfig:
     video_strength: float = 1.0
     audio_strength: float = 0.5
     strict: bool = False
+    window: tuple[float, float] | None = None
 
     def __post_init__(self):
         if self.mode not in NAG_MODES:
@@ -82,26 +85,30 @@ def text_segment(layout) -> tuple[int, int]:
     return int(text[0][0]), int(text[0][1])
 
 
-@torch.no_grad()
-def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, head_dim: int,
-                     device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    """Project the once-refined negative text through one block's qkv projection.
+def nag_active(state, options=None):
+    cfg = state.nag
+    return (cfg is not None and cfg.scale > 1 and cfg.alpha > 0
+            and (cfg.video_strength != 0 or cfg.audio_strength != 0)
+            and state.block_index is not None and cfg.first_block <= state.block_index <= cfg.last_block
+            and (state.current_sigma is None or state.current_sigma >= cfg.sigma_end)
+            and in_sigma_window(cfg.window, state.current_sigma)
+            and not any((options or {}).get("cond_or_uncond") or ()))
 
-    The sidecar hidden state is frozen at the refined embedding: it is not
-    re-evolved through earlier blocks. Native timestep modulation, Q/K norm,
-    and rotary positioning are applied before the keys are captured.
-    """
+
+def lite_delta(q, positive_kv, negative_kv, cfg):
+    """Text-only sidecar on at most NAG_CHUNK target queries."""
+    pos = F.scaled_dot_product_attention(q, *positive_kv)
+    neg = F.scaled_dot_product_attention(q, *negative_kv)
+    return nag_combine(pos, neg, cfg.scale, cfg.tau, cfg.alpha) - pos
+
+
+def negative_text_inputs(state, cfg, block_index, device, dtype):
+    """Modulated text and its native rotary table, shared by both NAG backends."""
     from comfy.ldm.minimax.model import rope_rotation_table
 
     runtime = state.nag_runtime
     if runtime is None:
         runtime = state.nag_runtime = NAGRuntime()
-    key = (state.current_sigma, str(device), dtype)
-    if key != runtime.cache_key:
-        runtime.kv_cache.clear()
-        runtime.cache_key = key
-    if block_index in runtime.kv_cache:
-        return runtime.kv_cache[block_index]
     if runtime.refined is None:
         runtime.refined = state.diffusion.preprocess_text_embeds(cfg.negative_context.to(device=device, dtype=dtype))
     block = state.blocks[block_index]
@@ -117,6 +124,23 @@ def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, hea
     positions = torch.zeros(hidden.shape[0], 3, dtype=torch.float64)
     positions[:, 0] = torch.arange(hidden.shape[0], dtype=torch.float64)
     rope = rope_rotation_table(state.diffusion.rope_freqs(positions, device), dtype)
+    return hidden, rope
+
+
+@torch.no_grad()
+def negative_text_kv(state, cfg: NAGConfig, block_index: int, *, heads: int, head_dim: int,
+                     device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project and cache the negative text's normalized, rotary-positioned K/V."""
+    key = (state.current_sigma, str(device), dtype)
+    runtime = state.nag_runtime
+    if runtime is not None and runtime.cache_key == key and block_index in runtime.kv_cache:
+        return runtime.kv_cache[block_index]
+    hidden, rope = negative_text_inputs(state, cfg, block_index, device, dtype)
+    runtime = state.nag_runtime
+    if key != runtime.cache_key:
+        runtime.kv_cache.clear()
+        runtime.cache_key = key
+    block = state.blocks[block_index]
     captured = []
 
     def capture(func, q, k, v, native_heads, *args, **kwargs):
@@ -140,31 +164,14 @@ def apply_nag(state, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: tor
               attn_mask: torch.Tensor | None = None, packed_attention=None) -> torch.Tensor:
     """Inject the NAG text-guidance delta into target audio/video attention rows."""
     cfg = state.nag
-    if cfg is None or state.layout is None or state.block_index is None:
-        return out
-    if not cfg.first_block <= state.block_index <= cfg.last_block:
-        return out
-    if cfg.alpha <= 0.0 or cfg.scale <= 1.0:
-        return out
-    if cfg.video_strength == 0.0 and cfg.audio_strength == 0.0:
-        return out
-    if state.current_sigma is not None and state.current_sigma < cfg.sigma_end:
-        return out
-    cond_or_uncond = (transformer_options or {}).get("cond_or_uncond")
-    if cond_or_uncond is not None and any(flag != 0 for flag in cond_or_uncond):
-        # NAG guides the positive branch only. Under a CFG guider the uncond
-        # forward (batched with cond, or separate under low VRAM) must pass
-        # through untouched, or the delta would distort the CFG difference.
-        state.note_decline("nag-uncond-forward")
+    if state.layout is None or not nag_active(state, transformer_options):
         return out
     if attn_mask is not None:
         # The real attention excluded masked keys; a maskless sidecar delta
         # would be computed over keys the model's output never saw.
-        state.note_decline("nag-preexisting-mask")
-        return out
+        raise ValueError("NAG cannot guide pre-masked H3 attention")
     if q.ndim != 4 or q.shape[0] != 1 or q.shape[2] != state.layout.seq_len:
-        state.note_decline("nag-unexpected-q-shape")
-        return out
+        raise ValueError("NAG requires native packed H3 queries")
 
     seg = target_segments(state.layout)
     t0, t1 = text_segment(state.layout)
@@ -179,30 +186,24 @@ def apply_nag(state, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: tor
         k_neg_all = torch.cat([k[:, :, :t0], k_neg, k[:, :, t1:]], dim=2)
         v_neg_all = torch.cat([v[:, :, :t0], v_neg, v[:, :, t1:]], dim=2)
         if packed_attention is None:
-            negative = F.scaled_dot_product_attention(q, k_neg_all, v_neg_all)
-        else:
-            # Reuse the positive result and the same configured backend/mask for
-            # the swapped text. Sparse execution must keep its visibility rule.
-            negative = packed_attention(q, k_neg_all, v_neg_all, k_neg.shape[2])
+            raise ValueError("packed NAG requires the selected attention backend")
+        negative = packed_attention(q, k_neg_all, v_neg_all, k_neg.shape[2])
 
     out = out.clone()
     for start, stop, strength in ((seg.audio_start, seg.audio_stop, cfg.audio_strength),
                                   (seg.video_start, seg.video_stop, cfg.video_strength)):
         if strength == 0.0 or stop <= start:
             continue
-        q_rows = q[:, :, start:stop, :]
-        if negative is None:
-            z_pos = F.scaled_dot_product_attention(q_rows, k[:, :, t0:t1], v[:, :, t0:t1])
-            z_neg = F.scaled_dot_product_attention(q_rows, k_neg, v_neg)
-        else:
-            z_pos, z_neg = positive[:, :, start:stop], negative[:, :, start:stop]
-        delta = nag_combine(z_pos, z_neg, cfg.scale, cfg.tau, cfg.alpha) - z_pos
-        if strength != 1.0:
-            delta = delta * strength
-        if skip_output_reshape:
-            out[:, :, start:stop, :].add_(delta.to(out.dtype))
-        else:
-            flat = delta.transpose(1, 2).reshape(1, stop - start, heads * head_dim)
-            out[:, start:stop, :].add_(flat.to(out.dtype))
+        for lo in range(start, stop, NAG_CHUNK):
+            hi = min(lo + NAG_CHUNK, stop)
+            if negative is None:
+                delta = lite_delta(q[:, :, lo:hi], (k[:, :, t0:t1], v[:, :, t0:t1]), (k_neg, v_neg), cfg)
+            else:
+                pos = positive[:, :, lo:hi]
+                delta = nag_combine(pos, negative[:, :, lo:hi], cfg.scale, cfg.tau, cfg.alpha) - pos
+            if skip_output_reshape:
+                out[:, :, lo:hi].add_(delta, alpha=strength)
+            else:
+                out[:, lo:hi].add_(delta.transpose(1, 2).flatten(2), alpha=strength)
     state.nag_calls += 1
     return out

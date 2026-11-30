@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
 
 from comfy.patcher_extension import WrappersMP
 
-from .attention import LOG, make_attention_override, prune_run_caches
+from .attention import LOG, feta_active, make_attention_override, prune_run_caches
 from .beat_refs import BEAT_REFS_KEY, parse_beat_refs
 from .context import (
     AUDIO_CONTEXT_MODES,
@@ -17,7 +18,8 @@ from .context import (
     make_freenoise_wrapper,
 )
 from .layout import padded_spatial_shape
-from .nag import NAG_MODES, NAGConfig
+from .nag import NAG_MODES, NAGConfig, nag_active
+from .sol import guided_sol, native_dense_backend, native_sol_patch
 from . import renoise
 from .prompt import (
     combine_conditioning_segments,
@@ -27,7 +29,7 @@ from .prompt import (
     parse_segment_durations,
     split_pipe_prompt,
 )
-from .state import AttentionPolicy, RuntimeState, require_eager_allocations, resolve_sigma, resolve_step
+from .state import AttentionPolicy, RuntimeState, require_eager_allocations, resolve_sigma, resolve_step, sigma_window
 from .timeline import (
     DEFAULT_DURATION_SECONDS,
     DURATION_CHOICES,
@@ -47,6 +49,7 @@ STAMP = "h3forge_block"
 STATE_GETTER = "h3forge_state_getter"
 POLICY_KEY = "h3forge_attention_policy"
 NAG_KEY = "h3forge_nag"
+FETA_KEY = "h3forge_feta"
 REFERENCE_INPUTS = (
     ("ref_images", "ref_image", "IMAGE", 9),
     ("ref_videos", "ref_video", "IMAGE", 3),
@@ -83,13 +86,8 @@ def _acquire_runtime(model, diffusion):
     state.default_policy = state.policy
     state.diffusion = diffusion
     state.blocks = diffusion.blocks
-    if "optimized_attention_override" in opts:
-        print(
-            f"{LOG} replacing an existing optimized_attention_override; "
-            "do not stack SolAttnH3 with H3Forge attention nodes",
-            flush=True,
-        )
-    opts["optimized_attention_override"] = make_attention_override(state)
+    state.override = make_attention_override(state)
+    opts.setdefault("optimized_attention_override", state.override)
     opts[STATE_GETTER] = lambda: state
     patched.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, ATTN_KEY, _run_wrapper(state))
     for i in range(len(diffusion.blocks)):
@@ -122,6 +120,11 @@ def _bind_forward_config(patched, state, configured_options):
     )
 
 
+def _schedule_inputs():
+    return {key: ("FLOAT", {"default": value, "min": 0.0, "max": 1.0, "step": 0.01})
+            for key, value in (("start_percent", 0.0), ("end_percent", 1.0))}
+
+
 class H3ForgeAttention:
     @classmethod
     def INPUT_TYPES(cls):
@@ -139,7 +142,7 @@ class H3ForgeAttention:
             "feta_first_layer": ("INT", {"default": 6, "min": 0, "max": 49}),
             "feta_last_layer": ("INT", {"default": 42, "min": 0, "max": 49}),
             "strict": ("BOOLEAN", {"default": False}),
-        }}
+        }, "optional": _schedule_inputs()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
@@ -148,7 +151,7 @@ class H3ForgeAttention:
 
     def patch(self, model, mode, temporal_window, spatial_radius, bridge_stride,
               first_dense_layers, first_dense_fraction, feta_enabled, feta_strength,
-              feta_max_gain, feta_first_layer, feta_last_layer, strict):
+              feta_max_gain, feta_first_layer, feta_last_layer, strict, start_percent=0.0, end_percent=1.0):
         diffusion = _require_h3(model)
         try:
             policy = AttentionPolicy(
@@ -158,11 +161,40 @@ class H3ForgeAttention:
                 feta_enabled=feta_enabled, feta_strength=feta_strength,
                 feta_max_gain=feta_max_gain, feta_first_layer=feta_first_layer,
                 feta_last_layer=feta_last_layer,
+                feta_window=sigma_window(model, start_percent, end_percent),
             )
         except ValueError as exc:
             raise ValueError(f"{LOG} {exc}") from exc
         patched, opts = _acquire_runtime(model, diffusion)
         opts[POLICY_KEY] = policy
+        return (patched,)
+
+
+class H3ForgeFETA:
+    @classmethod
+    def INPUT_TYPES(cls):
+        fields = H3ForgeAttention.INPUT_TYPES()["required"]
+        return {"required": {"model": ("MODEL",), "feta_weight": fields["feta_strength"],
+                             **{k: fields[k] for k in ("feta_max_gain", "feta_first_layer", "feta_last_layer")},
+                             **_schedule_inputs()}}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "patch"
+    CATEGORY = "model_patches/attention"
+    DESCRIPTION = "Scale target video using same-site temporal Q/K similarity on the selected attention backend."
+
+    def patch(self, model, feta_weight, feta_max_gain, feta_first_layer, feta_last_layer,
+              start_percent=0.0, end_percent=1.0):
+        diffusion = _require_h3(model)
+        window = sigma_window(model, start_percent, end_percent)
+        if feta_first_layer > feta_last_layer:
+            raise ValueError("feta_first_layer must not exceed feta_last_layer")
+        if (not feta_weight or feta_max_gain == 1) and STATE_GETTER not in model.model_options.get(
+                "transformer_options", {}):
+            return (model,)
+        patched, opts = _acquire_runtime(model, diffusion)
+        opts[FETA_KEY] = dict(feta_enabled=feta_weight > 0, feta_strength=feta_weight, feta_max_gain=feta_max_gain,
+                              feta_first_layer=feta_first_layer, feta_last_layer=feta_last_layer, feta_window=window)
         return (patched,)
 
 
@@ -182,7 +214,7 @@ class H3ForgeNAG:
             "video_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05}),
             "audio_strength": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 2.0, "step": 0.05}),
             "strict": ("BOOLEAN", {"default": False}),
-        }}
+        }, "optional": _schedule_inputs()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
@@ -196,7 +228,7 @@ class H3ForgeNAG:
     )
 
     def patch(self, model, negative, mode, nag_scale, nag_tau, nag_alpha, nag_sigma_end,
-              first_block, last_block, video_strength, audio_strength, strict):
+              first_block, last_block, video_strength, audio_strength, strict, start_percent=0.0, end_percent=1.0):
         diffusion = _require_h3(model)
         if len(negative) != 1:
             raise ValueError(f"{LOG} NAG expects exactly one negative conditioning entry, got {len(negative)}")
@@ -206,9 +238,13 @@ class H3ForgeNAG:
                 alpha=nag_alpha, sigma_end=nag_sigma_end, first_block=first_block,
                 last_block=last_block, video_strength=video_strength,
                 audio_strength=audio_strength, strict=strict,
+                window=sigma_window(model, start_percent, end_percent),
             )
         except ValueError as exc:
             raise ValueError(f"{LOG} {exc}") from exc
+        if ((nag_scale == 1 or not nag_alpha or not (video_strength or audio_strength))
+                and NAG_KEY not in model.model_options.get("transformer_options", {})):
+            return (model,)
         patched, opts = _acquire_runtime(model, diffusion)
         opts[NAG_KEY] = config
         return (patched,)
@@ -217,13 +253,50 @@ class H3ForgeNAG:
 class _BlockStamp:
     def __init__(self, state, index, previous=None):
         self.state, self.index, self.previous = state, index, previous
+        self.sol = native_sol_patch(previous)
 
     def __call__(self, args, extra):
         def original(block_args):
             self.state.block_index = self.index
             self.state.block_args = block_args
-            block_args["transformer_options"][STAMP] = self.index
+            opts = block_args["transformer_options"]
+            opts[STAMP] = self.index
             try:
+                state = self.state
+                if block_args.get("layout") is not None:
+                    state.layout = block_args["layout"]
+                producer = block_args.get("attention")
+                sol = self.sol or native_sol_patch(producer)
+                if sol is not None:
+                    if state.policy.mode == "flex_sliding":
+                        raise ValueError("Select one sparse kernel: Model Sparse Attention or Forge Flex")
+                    if producer is None:
+                        reason = sol.dense_reason(opts, state.layout.seq_len, self.index)
+                        if reason is None:
+                            raise RuntimeError("native Sol declined the H3 producer inside its configured sparse window")
+                        upstream = native_dense_backend(opts.get("optimized_attention_override"), state.override)
+                        block_args = {**block_args, "transformer_options": {
+                            **opts, "optimized_attention_override": make_attention_override(state, upstream)}}
+                        return extra["original_block"](block_args)
+                    else:
+                        nag, feta = nag_active(state, opts), feta_active(state)
+                        if nag or feta:
+                            def attention(h, rope_freqs, transformer_options):
+                                return guided_sol(state, sol, h, rope_freqs, transformer_options, nag=nag, feta=feta)
+                            block_args = {**block_args, "attention": attention}
+                        state.sparse_calls += 1
+                        return extra["original_block"](block_args)
+                elif producer is not None and (nag_active(state, opts) or feta_active(state) or state.policy.mode == "flex_sliding"):
+                    raise RuntimeError("the installed H3 attention producer does not expose a Forge guidance seam")
+
+                previous = opts.get("optimized_attention_override")
+                if previous is not None and previous is not getattr(state, "override", None):
+                    legacy = getattr(previous, "__qualname__", "") == "make_override.<locals>.override" and "sol" in previous.__module__.lower()
+                    if legacy and state.policy.mode == "flex_sliding":
+                        raise ValueError("Select one sparse kernel: SolAttnH3 or Forge Flex")
+                    if state.policy.mode == "flex_sliding" or nag_active(state, opts) or feta_active(state):
+                        local = {**opts, "optimized_attention_override": make_attention_override(state, previous, legacy_sol=legacy)}
+                        block_args = {**block_args, "transformer_options": local}
                 return extra["original_block"](block_args)
             finally:
                 # A previous hook may run ControlNet after the base block.
@@ -272,6 +345,8 @@ def _forward_wrapper(state, configured_options=None):
         # most recently wrote into the shared runtime state.
         config = configured_options if configured_options is not None else transformer_options
         state.policy = config.get(POLICY_KEY, state.default_policy or state.policy)
+        if FETA_KEY in config:
+            state.policy = replace(state.policy, **config[FETA_KEY])
         state.nag = config.get(NAG_KEY)
         # The token refiner can call optimized_attention before the first stamped
         # DiT block. Never let the previous forward's final block index make that
@@ -287,14 +362,24 @@ def _forward_wrapper(state, configured_options=None):
                 layout = PackedLayout(context.shape[1], x[0].shape[2], padded_h, padded_w, x[1].shape[-1],
                                       keyframes=payload.get("keyframes"), refs=payload.get("refs"))
             except Exception as exc:
-                if state.policy.strict:
+                if state.policy.strict or state.policy.mode == "flex_sliding" or state.policy.feta_enabled or state.nag:
                     raise
                 state.note_decline(f"layout-error:{type(exc).__name__}")
         state.layout = layout
         state.current_sigma = resolve_sigma(transformer_options)
         if state.current_sigma is None and timestep is not None:
             state.current_sigma = float(timestep.flatten()[0]) / 1000
-        state.step_index, state.total_steps = resolve_step(transformer_options, sigma=state.current_sigma)
+        if state.policy.mode == "flex_sliding":
+            state.step_index, state.total_steps = resolve_step(transformer_options, sigma=state.current_sigma)
+        # Sol nodes applied downstream replace the block hooks at graph build
+        # time. Compose with the live clone's hooks for this forward only.
+        replacements = transformer_options.get("patches_replace", {})
+        dit = replacements.get("dit", {})
+        rebound = {key: _BlockStamp(state, key[1], fn) for key, fn in dit.items()
+                   if key[0] == "double_block" and (native_sol_patch(fn) is not None
+                   or getattr(fn, "__qualname__", "") == "_make_stamp.<locals>.stamp" and "sol" in fn.__module__.lower())}
+        if rebound:
+            transformer_options = {**transformer_options, "patches_replace": {**replacements, "dit": {**dit, **rebound}}}
         sentinel = object()
         previous_layout = transformer_options.get("h3forge_active_layout", sentinel)
         if layout is not None:
@@ -807,6 +892,7 @@ class H3ForgeBeatRefMods:
 
 NODE_CLASS_MAPPINGS = {
     "H3ForgeAttention": H3ForgeAttention,
+    "H3ForgeFETA": H3ForgeFETA,
     "H3ForgeContextWindows": H3ForgeContextWindows,
     "H3ForgeTimelineContextWindows": H3ForgeTimelineContextWindows,
     "H3ForgePipePrompt": H3ForgePipePrompt,
@@ -818,6 +904,7 @@ NODE_CLASS_MAPPINGS = {
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ForgeAttention": "H3 Forge — Sliding Attention + FETA",
+    "H3ForgeFETA": "H3 Forge — Enhance-A-Video (FETA)",
     "H3ForgeContextWindows": "H3 Forge — Chained A/V Context Windows",
     "H3ForgeTimelineContextWindows": "H3 Forge — Timeline Context Windows",
     "H3ForgePipePrompt": "H3 Forge — Pipe Timeline Prompt",

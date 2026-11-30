@@ -41,21 +41,25 @@ The sparse policy is modality aware:
 
 The H3 temporal mapping is **not** guessed from token indices. Video time uses MiniMax-H3's `1,4,4,4,4` latent-token cadence and audio uses its native one-step grid. Both use 40 Hz ticks; `temporal_window` limits video and cross-modal links, while audio self-attention is uncapped.
 
-Both FlexAttention and block-mask construction are compiled. The block mask builder uses a private compiled code object and `H=None` because the policy is head-independent, then broadcast across H3's 56 heads. This avoids the eager `B × H × S × S` boolean grid that otherwise OOMs before the sparse kernel can run. Unsupported sparse contracts abort in strict mode; deliberately dense initial layers/steps remain allowed. Non-strict attention can fall back to the configured dense backend and records the reason. Context-window execution failures always abort the generation.
+Both FlexAttention and its head-independent `BlockMask` builder are compiled. The builder uses `H=None` and broadcasts across H3's heads. Forge passes the mask as `block_mask` and uses the standard scaled dot-product score (`score_mod=None`). A sparse block that cannot execute raises. Explicitly configured dense warmup layers and steps still use the model's dense backend.
 
 One compiled `flex_attention` runner is kept per concrete attention shape and mask specialization (segment table plus `temporal_window`, `spatial_radius`, `bridge_stride`), in an LRU between runs. Active sampling retains its working shapes to prevent recompilation on every denoising step; the caches are trimmed when the run ends. Each runner wraps its own private copy of `flex_attention`'s code object, because Dynamo counts recompiles per code object rather than per `torch.compile` wrapper: with one shared code object, a session that met more distinct shapes than Dynamo's budget (and a prompt edit is a new shape, since text tokens are part of it) would silently fall back to eager `flex_attention` and its full `S × S` score matrix. With a code object per runner and the mask's guarded values in the runner key, a runner never meets a second mask specialization, so it never approaches its budget. Evicting a runner resets its code object's Dynamo state and returns the code object to a pool for the next runner, so the LRU bounds retained Dynamo entries and private code objects. It does not evict PyTorch's process-wide Inductor/PyCodeCache modules or unload CUDA kernels; total backend compilation memory is outside this cache's ownership and is not bounded by it.
 
-### H3 FETA
+### H3 Forge — Enhance-A-Video (FETA)
 
-The optional enrichment path follows Enhance-A-Video's scalar FETA estimator but only samples MiniMax-H3's **target-video rows**:
+The standalone node adds FETA to the selected model attention backend. The existing inline FETA controls on **Sliding Attention + FETA** use the same estimator. The standalone settings take precedence when both nodes configure it.
 
-- same spatial sites are compared across time;
-- only a configurable sample of heads and spatial sites is used;
-- no full packed-sequence attention map is materialized;
-- the gain is applied only to target-video attention output rows;
-- target audio, text, references, and conditioning are left untouched.
+Forge gathers the target `video` segment as a frame-major latent patch grid. For each sampled head, spatial site and query frame `i`, it computes `P[i,j] = softmax_j(Q[i] · K[j] / sqrt(D))` across all `T` latent frames at that site. The scalar gain is `clamp((T + feta_weight) / (T - 1) × mean(1 - P[i,i]), 1, feta_max_gain)`. This measures same-site similarity in normalized, rotary-positioned Q/K before either sparse kernel selects its links. It estimates the dense temporal statistic and does not require the sparse kernel to expose probabilities.
 
-The default gain cap is intentionally conservative (`1.15`).
+Forge samples up to eight heads, 128 spatial sites and 32 evenly spaced query frames. All key frames participate. The estimator is exact for the sampled heads and sites through 32 frames. Longer clips approximate the mean over query frames with bounded work linear in `T`. The gain cap defaults to `1.15`. A single-frame clip, zero weight, a unit gain cap, and steps outside the inclusive schedule skip the statistic. [Enhance-A-Video reference estimator](https://github.com/NUS-HPC-AI-Lab/Enhance-A-Video/blob/16a7899e6f55f85ea19f1d3a415c6dc0c4096176/enhance_a_video/enhance.py) · [WanVideoWrapper port](https://github.com/kijai/ComfyUI-WanVideoWrapper/blob/a7439db30bed0c5b5fa437d77ae8a7bb220dfd00/enhance_a_video/enhance.py)
+
+### Rendering with Sol or Flex, NAG and FETA
+
+Wire **Model Sparse Attention** (`selection=sol-attn`) → **H3 Forge — Normalized Attention Guidance** → **H3 Forge — Enhance-A-Video (FETA)** into the sampler. The Forge nodes also work upstream of native Sol. For an entirely sparse DiT set native Sol's `start_percent=0`, `end_percent=1`, `min_tokens=0` and leave `dense_blocks` empty. `exact_kv_and_rows` preserves the exact conditioning sinks and audio query rows inside the sparse kernel. To use Forge Flex, select **Sliding Attention + FETA** instead of the Sol node and set both dense warmup controls to zero.
+
+One positive packed attention runs per block. NAG applies its L1-capped, alpha-blended delta to the configured target audio and video rows. FETA then multiplies the guided video rows before the block's output projection. This keeps NAG's positive norm reference independent of enhancement and applies the same video gain to the base features and the guidance delta. Both guidance nodes accept inclusive `start_percent` and `end_percent` using the model's percent-to-sigma conversion. NAG also respects its existing `nag_sigma_end`, block range and positive-branch gate.
+
+Native Sol supplies attention through its DiT block replacement. Forge observes the producer's existing QKV projection chunks and consumes the sparse output before its native output projection. Inactive blocks use the original producer. In `lite` mode the extra attentions cover only text keys. In `faithful_selective` mode Sol makes an additional sparse attention call on the selected blocks with the negative prefix, its own pooling statistics, and the original rotary positions of the common suffix. Adaptive Sol chooses blocks from each branch's features. Flex reuses the identical `BlockMask` when text lengths match and caches one rectangular remapping when they differ. Guidance schedules do not specialize the Flex kernel.
 
 ### H3 Forge — Chained A/V Context Windows
 
@@ -180,7 +184,7 @@ In `lite` mode the added attention cost is roughly `target rows × text length` 
 
 Knobs: start at `nag_scale 3.0` (not Wan's 11 — H3 is distilled, single-stream, and jointly generates speech and imagery, so aggressive attention extrapolation has more opportunities to damage identity, voice, or sync). Find stable `nag_tau`/`nag_alpha`, then leave them fixed and tune only the scale. `nag_sigma_end` stops NAG once sigma falls below it, saving compute in the late schedule. `first_block`/`last_block` select the DiT blocks; `video_strength`/`audio_strength` scale the injected delta per modality.
 
-The node composes with `H3 Forge — Sliding Attention + FETA` in either wiring order (both configure one shared H3Forge runtime) and works standalone. Do not stack generic ComfyUI-NAG on top.
+The node composes with Forge Flex, native ComfyUI Sol and the standalone Forge FETA node. Generic ComfyUI-NAG has a separate implementation.
 
 ### H3 Forge — Masked Interval Renoise + Renoise Stitch
 
@@ -227,6 +231,7 @@ or place the extracted `ComfyUI-H3Forge/` directory there, then restart ComfyUI.
 Six nodes should appear:
 
 - `H3 Forge — Sliding Attention + FETA`
+- `H3 Forge — Enhance-A-Video (FETA)`
 - `H3 Forge — Chained A/V Context Windows`
 - `H3 Forge — Timeline Context Windows`
 - `H3 Forge — Pipe Timeline Prompt`
@@ -425,10 +430,10 @@ Existing saved workflows whose blend is `pyramid` intentionally acquire the new 
 
 ## Important compatibility notes
 
-- **Do not stack `SolAttnH3` and H3Forge attention/NAG nodes on the same model.** Both own `optimized_attention_override`; H3Forge prints a warning if it replaces an existing override. Choose SolAttn or H3Forge for a given run.
+- Use one sparse kernel per model. Native ComfyUI Sol owns a chunked block producer and reinstalls an attention override at sampler preparation. The separate `SolAttnH3` pack sets `optimized_attention_override` and stamps the blocks. Forge preserves that override for guidance, rejects packed dense fallback on active legacy Sol blocks, and allows its exact prefix computation. Set the legacy dense warmup to zero for guided runs. Its packed NAG mode requires equal text lengths. The native Sol producer supports unequal text lengths.
 - H3Forge Context Windows *can* be used without H3Forge Attention.
 - FETA can be tested with `mode=dense`.
-- `strict=true` on the attention and NAG nodes is recommended for development / first GPU tests. Non-strict attention permits dense fallback. The context node has no strict switch: a window failure or a latent left without blend weight always aborts.
+- Sparse kernel failures and active guidance failures abort the run. The sparse/dense counters refer to main attention dispatch. NAG and FETA each count guided blocks.
 - This is inference experimentation, not a claim that MiniMax trained H3 with this exact sparse topology.
 - MiniMax describes native sparse-attention training, while the released ComfyUI inference path is dense. Start from the one-second default and treat shorter windows as an explicit quality/speed sweep.
 

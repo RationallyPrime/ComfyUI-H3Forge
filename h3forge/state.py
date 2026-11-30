@@ -5,6 +5,23 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+def sigma_window(model, start_percent, end_percent):
+    if not 0 <= start_percent <= end_percent <= 1:
+        raise ValueError("expected 0 <= start_percent <= end_percent <= 1")
+    if (start_percent, end_percent) == (0, 1):
+        return None
+    sampling = model.get_model_object("model_sampling")
+    return float(sampling.percent_to_sigma(end_percent)), float(sampling.percent_to_sigma(start_percent))
+
+
+def in_sigma_window(window, sigma):
+    if window is None:
+        return True
+    if sigma is None:
+        raise ValueError("a scheduled H3 guidance node needs the current sampler sigma")
+    return window[0] <= sigma <= window[1]
+
+
 def require_eager_allocations(diffusion):
     """Reject the native allocation recorder before custom window/guidance work.
 
@@ -35,6 +52,7 @@ class AttentionPolicy:
     feta_last_layer: int = 42
     feta_max_spatial_samples: int = 128
     feta_max_heads: int = 8
+    feta_window: tuple[float, float] | None = None
 
     def __post_init__(self):
         if self.feta_first_layer > self.feta_last_layer:
