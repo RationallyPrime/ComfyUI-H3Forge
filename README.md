@@ -172,7 +172,7 @@ Measured on GPU (four windows of 14.2 s overlapping 2.1 s, same seed and text wi
 
 H3's released checkpoints are guidance-distilled: a normal `BasicGuider` workflow already runs one forward per step and pays no CFG cost, but negative prompts do nothing at CFG 1. This node applies experimental negative-text guidance **without a second complete H3 transformer pass**. Its effect on a particular visual or audio defect needs a controlled comparison.
 
-H3 is structurally on the expensive side of the NAG divide: unlike Wan's external text cross-attention (where NAG costs roughly 12%), H3's text, references, audio, and video share one packed self-attention per block, like Flux (where faithful NAG costs closer to 87%). So this node implements **H3 NAG-Lite**, not faithful NAG:
+H3 packs text, references, audio, and video into one self-attention operation per block. Forge follows the reference NAG normalization in both modes. They differ in the attention features supplied to that formula. The default **H3 NAG-Lite** uses attention over text keys for its positive and negative contributions.
 
 1. the negative prompt is encoded and refined once;
 2. each selected block applies its current native timestep modulation, Q/K normalization and rotary positions to the negative text; projected keys/values are cached within that sigma;
