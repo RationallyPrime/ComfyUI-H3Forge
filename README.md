@@ -219,7 +219,7 @@ The example graph is in [`docs/renoise-workflows`](docs/renoise-workflows) in AP
 
 H3Forge uses native H3's `rope_rotation_table` and Fun ControlNet wrapper interfaces. Core-contract CI is pinned to ComfyUI `250b2e9551a7bc7a8ebb5beb07e0fecd2983e04a` and Torch 2.8. On that core, launch with **`--disable-comfy-compiler`**. Its per-model allocation recorder caused fatal asynchronous CUDA allocator errors during loaded-model tests. Forge checks the older core's recorder attribute before custom guidance or window execution.
 
-On ComfyUI **0.46.4** with PyTorch **2.10.0+cu130**, native Sol with NAG and FETA completed full H3 renders with the allocation compiler on and off. The #41 full-model Forge Flex run used the allocation compiler off. Flex still compiles its own attention kernel and block-mask builder with `torch.compile` in that configuration. [GPU measurements](https://github.com/RationallyPrime/ComfyUI-H3Forge/pull/41)
+On ComfyUI **0.46.4** with PyTorch **2.10.0+cu130**, native Sol with NAG and FETA completed full H3 renders with the allocation compiler on and off. Forge Flex with NAG-Lite and FETA also completed the 832 × 480, 107-frame render on an RTX PRO 6000 Blackwell in both settings. Flex compiles its own attention kernel and block-mask builder with `torch.compile` in either setting. [Compiler-off Flex and native Sol measurements](https://github.com/RationallyPrime/ComfyUI-H3Forge/pull/41) · [Compiler-on Flex measurements](https://github.com/RationallyPrime/ComfyUI-H3Forge/pull/42)
 
 ## Install
 
