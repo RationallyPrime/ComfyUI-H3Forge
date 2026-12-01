@@ -29,6 +29,7 @@ from .prompt import (
     parse_segment_durations,
     split_pipe_prompt,
 )
+from .refpacks import encode_refpack_pipe_prompt
 from .state import AttentionPolicy, RuntimeState, require_eager_allocations, resolve_sigma, resolve_step, sigma_window
 from .timeline import (
     DEFAULT_DURATION_SECONDS,
@@ -797,6 +798,101 @@ class H3ForgeReferencePipePrompt:
         return combine_conditioning_segments(conditionings, durations), latent
 
 
+class H3ForgeRefPackPipePrompt:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "references": ("BEXPLAINS_REFERENCES",),
+                "prompt": ("STRING", {"multiline": True, "dynamicPrompts": True}),
+                "width": ("INT", {"default": 1344, "min": 64, "max": 16384, "step": CANVAS_MULTIPLE}),
+                "height": ("INT", {"default": 768, "min": 64, "max": 16384, "step": CANVAS_MULTIPLE}),
+                "length": ("INT", {"default": 124, "min": 5, "max": 3600, "step": 17}),
+            },
+            "optional": {
+                "global_prompt": ("STRING", {
+                    "multiline": True,
+                    "dynamicPrompts": True,
+                    "default": "",
+                    "tooltip": "Optional anchor repeated inside every independently encoded segment before RefPacks assembly.",
+                }),
+                "segment_durations": ("STRING", {
+                    "default": "",
+                    "tooltip": "One positive number per segment, comma-separated. Empty means equal time.",
+                }),
+                "delimiter": ("STRING", {
+                    "default": "|",
+                    "tooltip": (
+                        "Segment separator. Defaults to | for existing workflows; ||| or %%% "
+                        "read more clearly in prompts that carry MiniMax <|...|> tokens. Text "
+                        "inside <|...|> is never split whatever you choose."
+                    ),
+                }),
+                "auto_outfit": ("BOOLEAN", {"default": True}),
+                "compress_motion": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": (
+                        "Off: slice video references to the leading window capped at output length, matching native H3. "
+                        "On: present complete source video clips even for shorter outputs."
+                    ),
+                }),
+                "allow_raw_prompt": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": (
+                        "Pass structured 6-section H3 prompts (including dialogue/overall_soundscape and "
+                        "non_diegetic_music) verbatim per beat without RefPacks section wrapping."
+                    ),
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("CONDITIONING", "LATENT", "STRING")
+    RETURN_NAMES = ("positive", "LATENT", "reference_map")
+    FUNCTION = "encode"
+    CATEGORY = "conditioning/minimax"
+    DESCRIPTION = (
+        "Independent pipe-delimited timeline prompts against one shared pre-encoded BExplains RefPacks "
+        "reference set (images, videos, and audio) with zero VAE calls. Requires ComfyUI-RefPacks and "
+        "ComfyUI-MiniMax-H3-RefPacks at execution time. Enable allow_raw_prompt for structured H3 beats "
+        "carrying dialogue (overall_soundscape) or score (non_diegetic_music)."
+    )
+
+    def encode(
+        self,
+        clip,
+        references,
+        prompt,
+        width,
+        height,
+        length,
+        global_prompt="",
+        segment_durations="",
+        delimiter="|",
+        auto_outfit=True,
+        compress_motion=False,
+        allow_raw_prompt=False,
+    ):
+        try:
+            return encode_refpack_pipe_prompt(
+                clip=clip,
+                references=references,
+                prompt=prompt,
+                width=width,
+                height=height,
+                length=length,
+                global_prompt=global_prompt,
+                segment_durations=segment_durations,
+                delimiter=delimiter,
+                auto_outfit=auto_outfit,
+                compress_motion=compress_motion,
+                allow_raw_prompt=allow_raw_prompt,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            raise ValueError(msg if msg.startswith(LOG) else f"{LOG} {msg}") from exc
+
+
 RENOISE_PLAN = "H3FORGE_RENOISE"
 CANVAS_MULTIPLE = 32
 
@@ -998,6 +1094,7 @@ NODE_CLASS_MAPPINGS = {
     "H3ForgeTimelineContextWindows": H3ForgeTimelineContextWindows,
     "H3ForgePipePrompt": H3ForgePipePrompt,
     "H3ForgeReferencePipePrompt": H3ForgeReferencePipePrompt,
+    "H3ForgeRefPackPipePrompt": H3ForgeRefPackPipePrompt,
     "H3ForgeNAG": H3ForgeNAG,
     "H3ForgeBeatRefMods": H3ForgeBeatRefMods,
     "H3ForgeRenoiseWindow": H3ForgeRenoiseWindow,
@@ -1010,6 +1107,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ForgeTimelineContextWindows": "H3 Forge — Timeline Context Windows",
     "H3ForgePipePrompt": "H3 Forge — Pipe Timeline Prompt",
     "H3ForgeReferencePipePrompt": "H3 Forge — Reference Pipe Timeline Prompt",
+    "H3ForgeRefPackPipePrompt": "H3 Forge — RefPack Pipe Timeline Prompt",
     "H3ForgeNAG": "H3 Forge — Normalized Attention Guidance",
     "H3ForgeBeatRefMods": "H3 Forge — RefMods Per Beat",
     "H3ForgeRenoiseWindow": "H3 Forge — Masked Interval Renoise",
