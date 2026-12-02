@@ -509,3 +509,19 @@ def test_native_sol_wiring_schedules_modalities_and_bootstrap(monkeypatch, sol_f
             expected = .85 * pos + .15 * extrapolated * factor.clamp(max=1)
             torch.testing.assert_close(result[start:], 2 * expected)
         assert torch.equal(run(*feature, sigma=.4), baseline)
+
+
+def test_feta_weight_per_frame_scales_with_window_length():
+    policy = AttentionPolicy(feta_enabled=True, feta_weight_per_frame=0.5)
+    for frames in (12, 85):
+        samples = torch.zeros(1, 1, frames, 1, 8)
+        raw = att.sampled_feta_raw_gain(policy, samples, samples)
+        torch.testing.assert_close(raw, torch.tensor(1.5))
+
+
+def test_feta_weight_accepts_large_fixed_values():
+    from h3forge.nodes import H3ForgeFETA
+    assert H3ForgeFETA.INPUT_TYPES()["required"]["feta_weight"][1]["max"] >= 128
+    policy = AttentionPolicy(feta_enabled=True, feta_strength=42)
+    samples = torch.zeros(1, 1, 85, 1, 8)
+    torch.testing.assert_close(att.sampled_feta_raw_gain(policy, samples, samples), torch.tensor(1 + 42 / 85))

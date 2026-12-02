@@ -59,6 +59,7 @@ class AttentionPolicy:
     first_dense_fraction: float = 0.15
     feta_enabled: bool = False
     feta_strength: float = -1.0  # Automatic H3 weight, resolved from the active layout.
+    feta_weight_per_frame: float = 0.0  # Above 0: weight = this * window latent frames, overriding feta_strength.
     feta_max_gain: float = 1.15
     feta_first_layer: int = 6
     feta_last_layer: int = 42

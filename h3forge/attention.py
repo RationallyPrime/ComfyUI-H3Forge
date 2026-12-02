@@ -357,7 +357,10 @@ def sampled_feta_raw_gain(policy, qv, kv):
     self_prob = probs[..., torch.arange(queries.numel(), device=kv.device), queries]
     # A fixed weight's contribution to uniform temporal attention is weight/T.
     # In automatic mode keep that contribution independent of the window length.
-    weight = frames / 4 if policy.feta_strength < 0 else policy.feta_strength
+    if policy.feta_weight_per_frame > 0:
+        weight = policy.feta_weight_per_frame * frames
+    else:
+        weight = frames / 4 if policy.feta_strength < 0 else policy.feta_strength
     return (1 - self_prob).mean() * ((frames + weight) / (frames - 1))
 
 
