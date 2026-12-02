@@ -525,3 +525,10 @@ def test_feta_weight_accepts_large_fixed_values():
     policy = AttentionPolicy(feta_enabled=True, feta_strength=42)
     samples = torch.zeros(1, 1, 85, 1, 8)
     torch.testing.assert_close(att.sampled_feta_raw_gain(policy, samples, samples), torch.tensor(1 + 42 / 85))
+
+
+def test_per_frame_input_only_on_feta_capable_nodes():
+    from h3forge.nodes import H3ForgeAttention, H3ForgeFETA, H3ForgeNAG
+    for node in (H3ForgeAttention, H3ForgeFETA):
+        assert "feta_weight_per_frame" in node.INPUT_TYPES()["optional"]
+    assert "feta_weight_per_frame" not in H3ForgeNAG.INPUT_TYPES().get("optional", {})

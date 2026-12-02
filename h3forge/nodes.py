@@ -137,8 +137,7 @@ def _feta_per_frame_input():
 def _legacy_strict_and_schedule():
     # Older workflows serialize widget values by position. Keep this hidden
     # Boolean before the two percentages; API prompts may omit it.
-    return {"strict": ("BOOLEAN", {"default": False, "hidden": True}), **_schedule_inputs(),
-            **_feta_per_frame_input()}
+    return {"strict": ("BOOLEAN", {"default": False, "hidden": True}), **_schedule_inputs()}
 
 
 class H3ForgeAttention:
@@ -161,7 +160,7 @@ class H3ForgeAttention:
             "feta_max_gain": ("FLOAT", {"default": 1.15, "min": 1.0, "max": 2.0, "step": 0.01}),
             "feta_first_layer": ("INT", {"default": 6, "min": 0, "max": 49}),
             "feta_last_layer": ("INT", {"default": 42, "min": 0, "max": 49}),
-        }, "optional": _legacy_strict_and_schedule()}
+        }, "optional": {**_legacy_strict_and_schedule(), **_feta_per_frame_input()}}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
