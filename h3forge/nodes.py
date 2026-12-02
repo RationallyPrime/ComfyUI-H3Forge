@@ -126,10 +126,19 @@ def _schedule_inputs():
             for key, value in (("start_percent", 0.0), ("end_percent", 1.0))}
 
 
+def _feta_per_frame_input():
+    # Appended last so positional widget values of saved workflows stay valid.
+    return {"feta_weight_per_frame": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 8.0, "step": 0.01,
+             "tooltip": "When above 0, the FETA weight is this value times the latent frame count T of the "
+             "current window, so one setting works at any window length (0.5 gives T/2, 42 at T=85). "
+             "Overrides the fixed weight; zero weight still disables FETA."})}
+
+
 def _legacy_strict_and_schedule():
     # Older workflows serialize widget values by position. Keep this hidden
     # Boolean before the two percentages; API prompts may omit it.
-    return {"strict": ("BOOLEAN", {"default": False, "hidden": True}), **_schedule_inputs()}
+    return {"strict": ("BOOLEAN", {"default": False, "hidden": True}), **_schedule_inputs(),
+            **_feta_per_frame_input()}
 
 
 class H3ForgeAttention:
@@ -144,10 +153,11 @@ class H3ForgeAttention:
             "first_dense_layers": ("INT", {"default": 2, "min": 0, "max": 50}),
             "first_dense_fraction": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01}),
             "feta_enabled": ("BOOLEAN", {"default": False}),
-            "feta_strength": ("FLOAT", {"default": AttentionPolicy.feta_strength, "min": -1.0, "max": 16.0,
+            "feta_strength": ("FLOAT", {"default": AttentionPolicy.feta_strength, "min": -1.0, "max": 256.0,
                                         "step": 0.05, "tooltip": "Negative selects automatic H3 weighting for the "
-                                        "current latent frame count. Zero disables FETA. Positive values set a fixed "
-                                        "Enhance-A-Video weight."}),
+                                        "current latent frame count (T/4). Zero disables FETA. Positive values set a "
+                                        "fixed Enhance-A-Video weight; about T/2 (42 for 85-frame windows) lets most "
+                                        "calls rise above 1."}),
             "feta_max_gain": ("FLOAT", {"default": 1.15, "min": 1.0, "max": 2.0, "step": 0.01}),
             "feta_first_layer": ("INT", {"default": 6, "min": 0, "max": 49}),
             "feta_last_layer": ("INT", {"default": 42, "min": 0, "max": 49}),
@@ -160,7 +170,8 @@ class H3ForgeAttention:
 
     def patch(self, model, mode, temporal_window, spatial_radius, bridge_stride,
               first_dense_layers, first_dense_fraction, feta_enabled, feta_strength,
-              feta_max_gain, feta_first_layer, feta_last_layer, strict=None, start_percent=0.0, end_percent=1.0):
+              feta_max_gain, feta_first_layer, feta_last_layer, strict=None, start_percent=0.0, end_percent=1.0,
+              feta_weight_per_frame=0.0):
         diffusion = _require_h3(model)
         try:
             policy = AttentionPolicy(
@@ -168,7 +179,7 @@ class H3ForgeAttention:
                 bridge_stride=bridge_stride, first_dense_layers=first_dense_layers,
                 first_dense_fraction=first_dense_fraction,
                 feta_enabled=feta_enabled, feta_strength=feta_strength,
-                feta_max_gain=feta_max_gain, feta_first_layer=feta_first_layer,
+                feta_weight_per_frame=feta_weight_per_frame, feta_max_gain=feta_max_gain, feta_first_layer=feta_first_layer,
                 feta_last_layer=feta_last_layer,
                 feta_window=sigma_window(model, start_percent, end_percent),
             )
@@ -185,7 +196,8 @@ class H3ForgeFETA:
         fields = H3ForgeAttention.INPUT_TYPES()["required"]
         return {"required": {"model": ("MODEL",), "feta_weight": fields["feta_strength"],
                              **{k: fields[k] for k in ("feta_max_gain", "feta_first_layer", "feta_last_layer")},
-                             **_schedule_inputs()}}
+                             **_schedule_inputs()},
+                "optional": _feta_per_frame_input()}
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
@@ -193,7 +205,7 @@ class H3ForgeFETA:
     DESCRIPTION = "Scale target video using same-site temporal Q/K similarity on the selected attention backend."
 
     def patch(self, model, feta_weight, feta_max_gain, feta_first_layer, feta_last_layer,
-              start_percent=0.0, end_percent=1.0):
+              start_percent=0.0, end_percent=1.0, feta_weight_per_frame=0.0):
         diffusion = _require_h3(model)
         window = sigma_window(model, start_percent, end_percent)
         if feta_first_layer > feta_last_layer:
@@ -202,7 +214,8 @@ class H3ForgeFETA:
                 "transformer_options", {}):
             return (model,)
         patched, opts = _acquire_runtime(model, diffusion)
-        opts[FETA_KEY] = dict(feta_enabled=feta_weight != 0, feta_strength=feta_weight, feta_max_gain=feta_max_gain,
+        opts[FETA_KEY] = dict(feta_enabled=feta_weight != 0, feta_strength=feta_weight,
+                              feta_weight_per_frame=feta_weight_per_frame, feta_max_gain=feta_max_gain,
                               feta_first_layer=feta_first_layer, feta_last_layer=feta_last_layer, feta_window=window)
         return (patched,)
 

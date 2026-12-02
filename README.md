@@ -391,7 +391,9 @@ If the combined result regresses, disable FETA first. Sparse routing and context
 
 ### FETA
 
-`feta_strength` on Sliding Attention and `feta_weight` on Enhance-A-Video use the same scale. A negative value selects automatic H3 weighting, zero disables the estimator, and a positive value sets the literal additive weight in `T + weight`.
+`feta_strength` on Sliding Attention and `feta_weight` on Enhance-A-Video use the same scale. A negative value selects automatic H3 weighting, zero disables the estimator, and a positive value sets the literal additive weight in `T + weight` (up to 256).
+
+`feta_weight_per_frame` (optional, 0 = off) sets the weight to this value times the latent frame count `T` of the current window, so one setting works at any window length. It overrides a positive `feta_strength`; a `feta_strength` of zero still disables FETA. Automatic mode is the same thing at 0.25. Under uniform temporal attention the raw gain is `1 + weight / T`, but real attention keeps part of its mass on the same frame, so the mean raw gain sits below that. Automatic weighting (T/4) left most calls under the clamp of 1 in an 85-latent-window render (raw mean 0.944, 352 of 888 calls above 1); about T/2 (0.5 per frame, 42 at T=85) with `feta_max_gain` 1.3 is the starting point for such windows.
 
 `feta_max_gain`
 : Hard safety cap on the resulting target-video attention-output multiplier.
