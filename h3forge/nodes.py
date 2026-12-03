@@ -1199,9 +1199,11 @@ class H3ForgeGuidance:
             "sol_extra_tokens": ("INT", {"default": 256, "min": 0, "max": 256, "step": 64}),
             "sol_sink_conditioning": (["exact_kv", "exact_kv_and_rows", "off"], {"default": "exact_kv_and_rows"}),
             "feta": ("BOOLEAN", {"default": True, "tooltip": "Enhance-A-Video on the target video."}),
-            "feta_weight_per_frame": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 8.0, "step": 0.01, "tooltip": (
-                "Weight = this × the latent frames of the current window (0.5 gives T/2, 42 at T=85), so it holds at "
-                "any window length. 0 uses feta_weight instead.")}),
+            "feta_weight_per_frame": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 8.0, "step": 0.01, "tooltip": (
+                "Weight = this × the latent frames of the current window (0.25 gives T/4, 21 at T=85), so it holds at "
+                "any window length. 0.5 made one takes cut at the end of a context window (new hair, new framing) on two "
+                "seeds in a Dec 3 2026 test; 0.25 kept them continuous and still changed the picture. 0 uses "
+                "feta_weight instead.")}),
             "feta_weight": ("FLOAT", {**feta["feta_strength"][1], "default": -1.0, "tooltip": (
                 "Fixed weight, used only when feta_weight_per_frame is 0. -1 is automatic (T/4).")}),
             "feta_max_gain": ("FLOAT", {**feta["feta_max_gain"][1], "default": 1.3}),
@@ -1236,7 +1238,7 @@ class H3ForgeGuidance:
 
     def patch(self, model, sparse_attention="sol-attn", sol_tau=1.3, sol_start_percent=0.2, sol_end_percent=1.0,
               sol_min_tokens=12288, sol_extra_tokens=256, sol_sink_conditioning="exact_kv_and_rows", feta=True,
-              feta_weight_per_frame=0.5, feta_weight=-1.0, feta_max_gain=1.3, feta_first_layer=6, feta_last_layer=42,
+              feta_weight_per_frame=0.25, feta_weight=-1.0, feta_max_gain=1.3, feta_first_layer=6, feta_last_layer=42,
               feta_start_percent=0.0, feta_end_percent=1.0, nag=True, nag_mode="lite", nag_scale=3.0, nag_tau=2.5,
               nag_alpha=0.15, nag_sigma_end=0.70, nag_first_block=8, nag_last_block=28, nag_video_strength=1.0,
               nag_audio_strength=0.5):
