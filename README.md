@@ -149,14 +149,15 @@ Use full Ref2VA grammar inside each segment (`subject_definitions`, `summary`, `
 
 ### H3 Forge — RefX Reference
 
-One node that builds a reference as either a **RefPack** group or a **RefMod** from the same pictures, with the settings our tests settled on.
+Loads and routes references that were already built in the concept-studio app. **RefX builds and encodes nothing.**
 
-- **Role and target.** Roles are character, dragon, item, location and style. `auto` builds characters, dragons and items as RefPacks (they need text addressing, for example `<Violet>`, when other people share the shot) and a lone location or style as a RefMod. Set `target` to override. Only the matching output is filled: wire `references` to the RefPack Pipe Prompt, or `mods` to the Continuum RefMod Bridge.
-- **Preparation.** One copy at full strength, `lead_image` moved to the front (most neutral photo first), masked subjects cut onto white, pictures upscaled to `short_edge` (default 1024, never downscaled). RefMods are built as Full Reference with separate images and are not saved to disk.
-- **Outputs.** `references` (chain several RefX nodes through the `references` input), `mods`, `prompt_hint` (the "keep the exact face..." sentence to add to the prompt when a subject is built as a RefMod) and `preview` (slot map and warnings).
-- **Needs at run time:** ComfyUI-RefPacks + ComfyUI-MiniMax-H3-RefPacks for RefPack, ComfyUI-MiniMaxH3Mod for RefMod. H3Forge imports neither.
+- **Pick one.** The `reference` list shows saved RefPack sets (`models/refpacks/references/*.references.safetensors`, read through ComfyUI-RefPacks) and saved RefMods (`models/refmods`, read through ComfyUI-MiniMaxH3Mod).
+- **Routing.** A RefPack set fills `references` (wire it to the RefPack Pipe Prompt; chain several RefX nodes through the `references` input, which merges them). A RefMod fills `mods` (wire it to the Continuum RefMod Bridge). Only the matching output is filled.
+- **Usage settings.** `strength` (default 1.0) and `copies` (default 1) apply to RefMods. Retention and the step curve stay on the Continuum RefMod Bridge and the Step Curve node.
+- **Preview.** Lists each group's alias, role, item count and Picture/Video/Audio slots, and warns that a RefMod has no text addressing. `prompt_hint` is the RefMod loader's own hint text.
+- **Run time:** needs ComfyUI-RefPacks (RefPacks) or ComfyUI-MiniMaxH3Mod (RefMods). H3Forge imports neither.
 
-Validation note: CPU tests cover routing, ordering, white cut, upscaling, preview text and delegation against stand-ins for both packs. Live GPU generation with RefX is not yet tested.
+Validation note: CPU tests cover listing, loading, merging, strength/copies and the preview against stand-ins for both packs. Live GPU use with built assets is not yet tested.
 
 ### H3 Forge — RefPack Pipe Timeline Prompt
 

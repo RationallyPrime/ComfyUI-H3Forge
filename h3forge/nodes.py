@@ -1101,78 +1101,61 @@ class H3ForgeBeatRefMods:
 
 
 class H3ForgeRefX:
-    """One reference builder: the same images become a RefPack group or a RefMod."""
+    """Load a RefPack set or a RefMod that concept-studio already built, and route it."""
 
     @classmethod
     def INPUT_TYPES(cls):
-        optional = {
-            "alias": ("STRING", {"default": "", "tooltip": (
-                "The name the shot prompt uses for this reference (RefPack), for example Violet. Empty = the name.")}),
-            "references": ("BEXPLAINS_REFERENCES", {"tooltip": "Chain another RefX or Add RefPack here; this one is appended."}),
-            "mask": ("MASK", {"tooltip": "Subject mask for image 1 (1 = subject). Characters, dragons and items are cut onto white."}),
-            "reference_megapixels": ("FLOAT", {"default": 0.3, "min": 0.01, "max": 8.0, "step": 0.05, "tooltip": (
-                "RefPack only: size each picture is encoded at (the H3 video default is 0.3). H3 Image packs ignore it.")}),
-        }
-        for i in range(2, refx.MAX_IMAGES + 1):
-            optional[f"image_{i}"] = ("IMAGE",)
-            optional[f"mask_{i}"] = ("MASK",)
         return {"required": {
-            "vae": ("VAE",),
-            "name": ("STRING", {"default": "character"}),
-            "role": (list(refx.ROLES), {"default": "character", "tooltip": (
-                "character, dragon and item are subjects: RefPack by default, cut onto white. "
-                "location and style: RefMod by default.")}),
-            "target": (list(refx.TARGETS), {"default": "auto", "tooltip": (
-                "auto = RefPack for characters, dragons and items (they need text addressing next to other people), "
-                "RefMod for a lone location or style. Only the chosen output is filled.")}),
-            "images": ("IMAGE", {"tooltip": "One image or a batch. 5-10 genuinely different views carry a likeness best."}),
-            "lead_image": ("INT", {"default": 1, "min": 1, "max": refx.MAX_IMAGES, "tooltip": (
-                "Which image goes first (1-based). Put the most neutral photo first: its expression can leak.")}),
-            "short_edge": ("INT", {"default": refx.DEFAULT_SHORT_EDGE, "min": 256, "max": 2048, "step": 32, "tooltip": (
-                "Pictures smaller than this are upscaled to it before encoding. Never downscaled here.")}),
-            "white_cut": ("BOOLEAN", {"default": True, "tooltip": "Cut masked subjects onto white (no effect without a mask)."}),
-        }, "optional": optional}
+            "reference": (refx.list_choices(), {"tooltip": (
+                "A saved RefPack set (models/refpacks/references) or RefMod (models/refmods) built in the "
+                "concept-studio app. RefPacks go to the RefPack Pipe Prompt, RefMods to the Continuum RefMod Bridge.")}),
+            "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": (
+                "RefMod only. 1.0 = full reference, the best in our tests; lower blurs it toward a softened copy.")}),
+            "copies": ("INT", {"default": 1, "min": 1, "max": refx.MAX_COPIES, "tooltip": (
+                "RefMod only. Repeats the same mod; each copy costs its full tokens in every block. One copy is the default.")}),
+        }, "optional": {
+            "references": ("BEXPLAINS_REFERENCES", {"tooltip": "RefPack only: sets from other RefX nodes to merge this one into."}),
+        }}
 
     RETURN_TYPES = ("BEXPLAINS_REFERENCES", "H3_REF_MODS", "STRING", "STRING")
     RETURN_NAMES = ("references", "mods", "prompt_hint", "preview")
-    FUNCTION = "build"
+    FUNCTION = "load"
     CATEGORY = "H3 Forge"
     EXPERIMENTAL = True
     DESCRIPTION = (
-        "Builds one reference from your pictures as either a RefPack group (text-addressable, for characters and "
-        "dragons next to other people) or a RefMod (a picture latent in context, fine for a single location). "
-        "One copy at full strength, pictures ordered with the neutral one first, subjects cut onto white. Only "
-        "the output that matches the chosen target is filled: wire references to the RefPack Pipe Prompt or mods "
-        "to the Continuum RefMod Bridge. prompt_hint is the sentence to add to the prompt for a RefMod. "
-        "Needs ComfyUI-RefPacks and ComfyUI-MiniMax-H3-RefPacks (RefPack) or ComfyUI-MiniMaxH3Mod (RefMod) at run time."
+        "Picks a reference that was built in the concept-studio app and uses it: a RefPack set fills `references` "
+        "(wire it to the RefPack Pipe Prompt), a RefMod fills `mods` (wire it to the Continuum RefMod Bridge). Only "
+        "the matching output is filled. RefX does not build or encode anything. Needs ComfyUI-RefPacks (RefPack) or "
+        "ComfyUI-MiniMaxH3Mod (RefMod) at run time."
     )
 
-    def build(self, vae, name, role, target, images, lead_image=1, short_edge=refx.DEFAULT_SHORT_EDGE,
-              white_cut=True, alias="", references=None, mask=None, reference_megapixels=0.3, **kwargs):
-        alias = (alias or "").strip() or name
-        batches = [images] + [kwargs[f"image_{i}"] for i in range(2, refx.MAX_IMAGES + 1) if kwargs.get(f"image_{i}") is not None]
-        masks = [mask] + [kwargs.get(f"mask_{i}") for i in range(2, 2 + len(batches) - 1)]
-        chosen = refx.resolve_target(role, target)
-        prepared = refx.prepare_images(batches, masks, role, lead_image, short_edge, white_cut)
-        cut = bool(white_cut and any(m is not None for m in masks) and role in refx._WHITE_CUT_ROLES)
-        first_slot = 1 + sum(len(g["entries"]) for g in (references or {}).get("groups", []) if g.get("role") in ("character", "item", "subject", "location", "style", "reference", "outfit"))
-        preview = refx.build_preview(alias, role, chosen, len(prepared), cut, first_slot)
-        hint = "" if chosen == "refpack" else refx.anchor_sentence(role, alias)
-        print(f"{LOG} {preview.splitlines()[0]}", flush=True)
-        if chosen == "refpack":
-            encode_cls = refx.require_node("BExplainsH3EncodeImages", "ComfyUI-MiniMax-H3-RefPacks")
-            add_cls = refx.require_node("BExplainsAddRefPack", "ComfyUI-RefPacks")
-            extra = {f"image_{i + 1}": img for i, img in enumerate(prepared[1:], start=1)}
-            pack = encode_cls().encode(vae, prepared[0], name, reference_megapixels=reference_megapixels, **extra)[0]
-            refs = add_cls().add(pack, refx.pack_role(role), references=references, alias=alias)[0]
-            return (refs, [], hint, preview)
-        extract_cls = refx.require_node("MiniMaxH3RefModExtract", "ComfyUI-MiniMaxH3Mod")
-        concept = {"character": "identity", "dragon": "identity", "location": "background", "style": "style"}.get(role, "generic")
-        result = extract_cls.execute(
-            name=name, mode="Full Reference", refs_image={f"ref_image_{i + 1}": img for i, img in enumerate(prepared)},
-            vae=vae, ref_resolution=short_edge, image_refs="separate", save=False, concept_type=concept)
-        mods = result.args[0] if hasattr(result, "args") else result[0]
-        return (references if references is not None else {"target": "h3", "groups": []}, list(mods), hint, preview)
+    @classmethod
+    def VALIDATE_INPUTS(cls, reference=None, **kwargs):
+        try:
+            refx.parse_choice(reference)
+        except ValueError as exc:
+            return str(exc)
+        return True
+
+    def load(self, reference, strength=1.0, copies=1, references=None):
+        kind, name = refx.parse_choice(reference)
+        if kind == "none":
+            raise ValueError("Pick a saved RefPack set or RefMod in H3 Forge — RefX.")
+        if kind == "refpack":
+            loader = refx.require_node("BExplainsLoadRefPacksReferences", "ComfyUI-RefPacks")
+            loaded = loader().load(name)[0]
+            if references is not None:
+                merge = refx.require_node("BExplainsMergeRefPackBundles", "ComfyUI-RefPacks")
+                loaded = merge().merge(references, loaded)[0]
+            preview = refx.describe_references(loaded)
+            print(f"{LOG} RefX loaded RefPack set {name}", flush=True)
+            return (loaded, [], "", preview)
+        loader = refx.require_node("MiniMaxH3RefModsLoader", "ComfyUI-MiniMaxH3Mod")
+        base, hint = loader().load(show_info=False, mod_1=name, strength_1=1.0, copies_1=1)
+        mods = refx.with_strength_and_copies(base, strength, copies)
+        preview = refx.describe_mods(name, base, strength, copies)
+        print(f"{LOG} RefX loaded RefMod {name}", flush=True)
+        return (references if references is not None else {"target": "h3", "groups": []}, mods, hint or "", preview)
 
 
 NODE_CLASS_MAPPINGS = {
