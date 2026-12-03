@@ -147,6 +147,17 @@ This node uses native Ref2VA preparation once and independently encodes every pr
 
 Use full Ref2VA grammar inside each segment (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`) with stable `<Picture i>`, `<Video i>`, and `<Audio i>` labels. All segments share one reference payload. Native `MiniMaxH3AddGuide` can add image, clip, or audio anchors at specific frames when that is the desired control.
 
+### H3 Forge — RefX Reference
+
+One node that builds a reference as either a **RefPack** group or a **RefMod** from the same pictures, with the settings our tests settled on.
+
+- **Role and target.** Roles are character, dragon, item, location and style. `auto` builds characters, dragons and items as RefPacks (they need text addressing, for example `<Violet>`, when other people share the shot) and a lone location or style as a RefMod. Set `target` to override. Only the matching output is filled: wire `references` to the RefPack Pipe Prompt, or `mods` to the Continuum RefMod Bridge.
+- **Preparation.** One copy at full strength, `lead_image` moved to the front (most neutral photo first), masked subjects cut onto white, pictures upscaled to `short_edge` (default 1024, never downscaled). RefMods are built as Full Reference with separate images and are not saved to disk.
+- **Outputs.** `references` (chain several RefX nodes through the `references` input), `mods`, `prompt_hint` (the "keep the exact face..." sentence to add to the prompt when a subject is built as a RefMod) and `preview` (slot map and warnings).
+- **Needs at run time:** ComfyUI-RefPacks + ComfyUI-MiniMax-H3-RefPacks for RefPack, ComfyUI-MiniMaxH3Mod for RefMod. H3Forge imports neither.
+
+Validation note: CPU tests cover routing, ordering, white cut, upscaling, preview text and delegation against stand-ins for both packs. Live GPU generation with RefX is not yet tested.
+
 ### H3 Forge — RefPack Pipe Timeline Prompt
 
 Shared-timeline adapter for pre-encoded [ComfyUI-RefPacks](https://github.com/BExplains/ComfyUI-RefPacks) + [ComfyUI-MiniMax-H3-RefPacks](https://github.com/BExplains/ComfyUI-MiniMax-H3-RefPacks) bundles (`BEXPLAINS_REFERENCES`). It connects directly to `BExplainsLoadRefPacksReferences`, `BExplainsAddRefPack`, or `BExplainsMergeRefPackBundles`, reuses the cached visual/audio reference latents and vision frames once across every pipe-delimited beat, and makes **zero VAE or Audio VAE calls**.
@@ -259,6 +270,7 @@ Six nodes should appear:
 - `H3 Forge — Timeline Context Windows`
 - `H3 Forge — Pipe Timeline Prompt`
 - `H3 Forge — Reference Pipe Timeline Prompt`
+- `H3 Forge — RefX Reference` (requires one of the packs above at run time)
 - `H3 Forge — RefPack Pipe Timeline Prompt` (requires `ComfyUI-RefPacks` + `ComfyUI-MiniMax-H3-RefPacks` at run time)
 - `H3 Forge — Normalized Attention Guidance` (experimental)
 
