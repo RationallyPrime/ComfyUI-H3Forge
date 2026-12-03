@@ -1,4 +1,4 @@
-"""CPU tests for H3 Forge RefX: routing, image preparation, preview, and delegation."""
+"""CPU tests for H3 Forge RefX: it lists, loads and routes saved references, and never encodes."""
 from __future__ import annotations
 
 import sys
@@ -6,155 +6,123 @@ import types
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from h3forge import refx
 from test_nodes import _import_nodes
 
+SET = {"target": "h3", "groups": [
+    {"role": "character", "alias": "Violet", "name": "violet", "entries": [{"kind": "image"}, {"kind": "image"}]},
+    {"role": "location", "name": "hall", "entries": [{"kind": "image"}]},
+    {"role": "motion", "alias": "Run", "name": "run", "entries": [{"kind": "video"}]},
+]}
 
-def _img(h, w, value=0.5):
-    return torch.full((1, h, w, 3), value)
+
+def test_choices_list_sets_then_mods_and_skip_other_files():
+    out = refx.list_choices(["a.references.safetensors", "single.safetensors", "b.references.safetensors"],
+                            ["(none)", "violet_v2", "aretia_hall"])
+    assert out == ["(none)", "refpack: a.references.safetensors", "refpack: b.references.safetensors",
+                   "refmod: aretia_hall", "refmod: violet_v2"]
+    assert refx.list_choices([], []) == ["(none)"]
 
 
-def test_auto_target_follows_the_role():
-    assert refx.resolve_target("character", "auto") == "refpack"
-    assert refx.resolve_target("dragon", "auto") == "refpack"
-    assert refx.resolve_target("item", "auto") == "refpack"
-    assert refx.resolve_target("location", "auto") == "refmod"
-    assert refx.resolve_target("style", "auto") == "refmod"
-    assert refx.resolve_target("location", "refpack") == "refpack"
+def test_parse_choice():
+    assert refx.parse_choice("(none)") == ("none", "")
+    assert refx.parse_choice("refpack: x.references.safetensors") == ("refpack", "x.references.safetensors")
+    assert refx.parse_choice("refmod: violet_v2") == ("refmod", "violet_v2")
     with pytest.raises(ValueError):
-        refx.resolve_target("pet", "auto")
+        refx.parse_choice("whatever")
 
 
-def test_dragons_are_characters_to_the_pack():
-    assert refx.pack_role("dragon") == "character"
-    assert refx.pack_role("location") == "location"
+def test_describe_references_shows_alias_role_and_slots():
+    text = refx.describe_references(SET)
+    assert "Violet: character, 2 items [Picture 1, Picture 2] address as <Violet>" in text
+    assert "hall: location, 1 item [Picture 3] address as (no alias" in text
+    assert "Run: motion, 1 item [Video 1]" in text
 
 
-def test_lead_image_moves_to_front_and_keeps_the_rest_in_order():
-    assert refx.order_images(["a", "b", "c", "d"], 3) == ["c", "a", "b", "d"]
-    assert refx.order_images(["a", "b"], 1) == ["a", "b"]
+def test_strength_scales_and_copies_repeat_within_limits():
+    mods = [("m", 1.0), ("n", 0.5)]
+    assert refx.with_strength_and_copies(mods, 1.0, 1) == mods
+    assert refx.with_strength_and_copies(mods, 0.5, 2) == [("m", 0.5), ("n", 0.25)] * 2
+    assert len(refx.with_strength_and_copies(mods, 1.0, 99)) == 2 * refx.MAX_COPIES
     with pytest.raises(ValueError):
-        refx.order_images(["a"], 2)
+        refx.with_strength_and_copies(mods, 1.5, 1)
 
 
-def test_white_cut_replaces_background_only():
-    image = torch.zeros(1, 4, 4, 3)
-    mask = torch.zeros(4, 4)
-    mask[1:3, 1:3] = 1.0
-    out = refx.cut_onto_white(image, mask)
-    assert torch.all(out[0, 1:3, 1:3] == 0.0)
-    assert out[0, 0, 0].tolist() == [1.0, 1.0, 1.0]
+class _FakeSetLoader:
+    seen = None
+
+    def load(self, filename):
+        _FakeSetLoader.seen = filename
+        return ({"target": "h3", "groups": [dict(g) for g in SET["groups"][:1]]},)
 
 
-def test_upscale_reaches_short_edge_and_never_downscales():
-    up = refx.upscale_short_edge(_img(256, 512), 1024)
-    assert up.shape == (1, 1024, 2048, 3)
-    assert 0.0 <= float(up.min()) and float(up.max()) <= 1.0
-    big = _img(1500, 2000)
-    assert refx.upscale_short_edge(big, 1024) is big
+class _FakeMerge:
+    def merge(self, bundle_1, bundle_2, **kw):
+        return ({"target": "h3", "groups": bundle_1["groups"] + bundle_2["groups"]},)
 
 
-def test_prepare_orders_cuts_and_upscales_subjects():
-    a, b = _img(256, 256, 0.2), _img(256, 256, 0.8)
-    mask = torch.ones(1, 256, 256)
-    out = refx.prepare_images([a, b], [mask, None], "character", lead_image=2, short_edge=512)
-    assert len(out) == 2 and all(o.shape == (1, 512, 512, 3) for o in out)
-    assert abs(float(out[0].mean()) - 0.8) < 1e-3          # image 2 leads, unmasked
-    assert abs(float(out[1].mean()) - 0.2) < 1e-3          # image 1 follows, full mask keeps it
-    white = refx.prepare_images([a], [torch.zeros(1, 256, 256)], "character", short_edge=256)
-    assert float(white[0].min()) == 1.0                    # mask of zeros cuts everything to white
-    loc = refx.prepare_images([a], [torch.zeros(1, 256, 256)], "location", short_edge=256)
-    assert abs(float(loc[0].mean()) - 0.2) < 1e-6          # locations are never cut
-
-
-def test_prepare_rejects_more_than_eight_images():
-    with pytest.raises(ValueError):
-        refx.prepare_images([torch.zeros(9, 8, 8, 3)], None, "character")
-
-
-def test_preview_explains_slots_and_warns():
-    text = refx.build_preview("Violet", "character", "refpack", 3, False)
-    assert "<Violet>" in text and "Picture 1 (lead" in text and "Picture 3" in text
-    assert "not cut onto white" in text
-    bad = refx.build_preview("Violet", "character", "refmod", 1, True)
-    assert "merges with other people" in bad and "keep the exact face" in bad
-    assert "one angle" in bad
-    assert "fewer tokens" in refx.build_preview("Hall", "location", "refpack", 5, False)
-
-
-class _FakeEncode:
-    seen = {}
-
-    def encode(self, vae, images, name, target=None, reference_megapixels=0.3, **kw):
-        _FakeEncode.seen = {"count": 1 + len(kw), "mp": reference_megapixels, "name": name, "keys": sorted(kw)}
-        return ({"name": name, "entries": [object()] * (1 + len(kw)), "target": "h3"},)
-
-
-class _FakeAdd:
-    def add(self, refpack, role, references=None, alias=""):
-        groups = list((references or {"groups": []})["groups"])
-        groups.append({"role": role, "alias": alias, "name": refpack["name"], "entries": refpack["entries"]})
-        return ({"target": "h3", "groups": groups},)
-
-
-class _FakeExtract:
-    seen = {}
+class _FakeModsLoader:
+    seen = None
 
     @classmethod
-    def execute(cls, **kw):
-        _FakeExtract.seen = kw
-        return SimpleNamespace(args=([(SimpleNamespace(name=kw["name"]), 1.0)], "details"))
+    def INPUT_TYPES(cls):
+        return {"required": {"mod_1": (["(none)", "violet_v2"],)}}
+
+    def load(self, **kw):
+        _FakeModsLoader.seen = kw
+        return ([(SimpleNamespace(kind="image", token_count=1088), 1.0)], "hint words")
 
 
 @pytest.fixture
 def node(monkeypatch):
     nodes = _import_nodes(monkeypatch)
     fake = types.ModuleType("nodes")
-    fake.NODE_CLASS_MAPPINGS = {"BExplainsH3EncodeImages": _FakeEncode, "BExplainsAddRefPack": _FakeAdd,
-                                "MiniMaxH3RefModExtract": _FakeExtract}
+    fake.NODE_CLASS_MAPPINGS = {"BExplainsLoadRefPacksReferences": _FakeSetLoader,
+                                "BExplainsMergeRefPackBundles": _FakeMerge,
+                                "MiniMaxH3RefModsLoader": _FakeModsLoader}
     monkeypatch.setitem(sys.modules, "nodes", fake)
     return nodes.H3ForgeRefX()
 
 
-def test_character_builds_a_refpack_and_leaves_mods_empty(node):
-    refs, mods, hint, preview = node.build(vae=None, name="violet", role="character", target="auto",
-                                           images=_img(300, 300), alias="Violet", short_edge=512,
-                                           image_2=_img(300, 300), reference_megapixels=0.5)
-    assert mods == [] and hint == ""
-    assert refs["groups"][0]["role"] == "character" and refs["groups"][0]["alias"] == "Violet"
-    assert _FakeEncode.seen["count"] == 2 and _FakeEncode.seen["mp"] == 0.5
+def test_a_saved_set_goes_to_references_and_mods_stay_empty(node):
+    refs, mods, hint, preview = node.load("refpack: s.references.safetensors")
+    assert _FakeSetLoader.seen == "s.references.safetensors"
+    assert refs["groups"][0]["alias"] == "Violet" and mods == [] and hint == ""
     assert "<Violet>" in preview
 
 
-def test_chaining_appends_to_incoming_references(node):
-    first, *_ = node.build(vae=None, name="a", role="character", target="auto", images=_img(64, 64), short_edge=256)
-    both, *_ = node.build(vae=None, name="b", role="dragon", target="auto", images=_img(64, 64), short_edge=256,
-                          references=first)
-    assert [g["alias"] for g in both["groups"]] == ["a", "b"]
-    assert [g["role"] for g in both["groups"]] == ["character", "character"]
+def test_sets_chain_through_the_references_input(node):
+    first, *_ = node.load("refpack: s.references.safetensors")
+    both, *_ = node.load("refpack: s.references.safetensors", references=first)
+    assert len(both["groups"]) == 2
 
 
-def test_location_builds_a_refmod_with_defaults_from_the_tests(node):
-    refs, mods, hint, preview = node.build(vae=None, name="hall", role="location", target="auto",
-                                           images=_img(300, 300), short_edge=512)
-    seen = _FakeExtract.seen
-    assert seen["mode"] == "Full Reference" and seen["image_refs"] == "separate" and seen["save"] is False
-    assert seen["ref_resolution"] == 512 and list(seen["refs_image"]) == ["ref_image_1"]
-    assert seen["refs_image"]["ref_image_1"].shape[1] == 512
-    assert len(mods) == 1 and mods[0][1] == 1.0 and hint == ""
-    assert "REFMOD" in preview
+def test_a_saved_refmod_goes_to_mods_with_strength_and_copies(node):
+    refs, mods, hint, preview = node.load("refmod: violet_v2", strength=0.8, copies=2)
+    assert _FakeModsLoader.seen["mod_1"] == "violet_v2" and _FakeModsLoader.seen["strength_1"] == 1.0
+    assert len(mods) == 2 and abs(mods[0][1] - 0.8) < 1e-9
+    assert hint == "hint words" and refs["groups"] == []
+    assert "no text addressing" in preview and "Strength below 1" in preview
 
 
-def test_forced_refmod_character_gets_the_keep_face_sentence(node):
-    _, mods, hint, _ = node.build(vae=None, name="violet", role="character", target="refmod",
-                                  images=_img(300, 300), alias="Violet", short_edge=512)
-    assert "keep the exact face" in hint and "Violet" in hint and len(mods) == 1
+def test_none_choice_asks_for_a_pick(node):
+    with pytest.raises(ValueError, match="Pick a saved"):
+        node.load("(none)")
 
 
 def test_missing_pack_gives_a_clear_error(monkeypatch):
     nodes = _import_nodes(monkeypatch)
     monkeypatch.setitem(sys.modules, "nodes", types.ModuleType("nodes"))
-    with pytest.raises(RuntimeError, match="ComfyUI-MiniMax-H3-RefPacks"):
-        nodes.H3ForgeRefX().build(vae=None, name="x", role="character", target="auto", images=_img(64, 64))
+    with pytest.raises(RuntimeError, match="ComfyUI-RefPacks"):
+        nodes.H3ForgeRefX().load("refpack: x.references.safetensors")
+
+
+def test_validation_accepts_known_choices_only(monkeypatch):
+    nodes = _import_nodes(monkeypatch)
+    assert nodes.H3ForgeRefX.VALIDATE_INPUTS("refmod: anything") is True
+    assert isinstance(nodes.H3ForgeRefX.VALIDATE_INPUTS("junk"), str)
+
+
+def test_refx_has_no_encoding_path():
+    assert not hasattr(refx, "prepare_images") and not hasattr(refx, "cut_onto_white")
