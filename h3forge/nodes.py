@@ -202,7 +202,10 @@ class H3ForgeFETA:
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "model_patches/attention"
-    DESCRIPTION = "Scale target video using same-site temporal Q/K similarity on the selected attention backend."
+    # Kept so saved graphs load; H3 Forge — Guidance holds FETA with Sol and NAG.
+    DEPRECATED = True
+    DESCRIPTION = ("Scale target video using same-site temporal Q/K similarity on the selected attention backend. "
+                   "Replaced by H3 Forge — Guidance, which holds FETA with Sol and NAG.")
 
     def patch(self, model, feta_weight, feta_max_gain, feta_first_layer, feta_last_layer,
               start_percent=0.0, end_percent=1.0, feta_weight_per_frame=0.0):
@@ -1121,8 +1124,10 @@ class H3ForgeRefX:
     RETURN_NAMES = ("references", "mods", "prompt_hint", "preview")
     FUNCTION = "load"
     CATEGORY = "H3 Forge"
-    EXPERIMENTAL = True
+    # Kept so saved graphs load; the MMH3 cockpit's MMH3 • References holds the whole cast.
+    DEPRECATED = True
     DESCRIPTION = (
+        "Replaced by MMH3 • References in the cockpit. "
         "Picks a reference that was built in the concept-studio app and uses it: a RefPack set fills `references` "
         "(wire it to the RefPack Pipe Prompt), a RefMod fills `mods` (wire it to the Continuum RefMod Bridge). Only "
         "the matching output is filled. RefX does not build or encode anything. Needs ComfyUI-RefPacks (RefPack) or "
@@ -1158,7 +1163,110 @@ class H3ForgeRefX:
         return (references if references is not None else {"target": "h3", "groups": []}, mods, hint or "", preview)
 
 
+def _native_node_output(output):
+    """The first result of a ComfyUI node, V3 (NodeOutput.args) or V1 (a tuple)."""
+    args = getattr(output, "args", None)
+    return args[0] if args is not None else output[0]
+
+
+def apply_sol(model, tau, start_percent, end_percent, min_tokens, extra_tokens, sink_conditioning):
+    """ComfyUI's own Sol sparse attention (core BlockSparseAttention, method sol-attn) on the model line."""
+    import nodes as comfy_nodes
+    sol = comfy_nodes.NODE_CLASS_MAPPINGS.get("BlockSparseAttention")
+    if sol is None:
+        raise ValueError(f"{LOG} Sol sparse attention needs ComfyUI's BlockSparseAttention node (ComfyUI 0.46 or later).")
+    return _native_node_output(sol.execute(
+        model, {"selection": "sol-attn", "tau": tau}, start_percent, end_percent, dense_blocks="",
+        min_tokens=min_tokens, extra_tokens=extra_tokens, sink_conditioning=sink_conditioning))
+
+
+class H3ForgeGuidance:
+    """Sol sparse attention, FETA and NAG on one node, applied in one fixed order."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        nag = H3ForgeNAG.INPUT_TYPES()["required"]
+        feta = H3ForgeAttention.INPUT_TYPES()["required"]
+        fraction = {"min": 0.0, "max": 1.0, "step": 0.01}
+        return {"required": {
+            "model": ("MODEL",),
+            "sparse_attention": (["sol-attn", "off"], {"default": "sol-attn", "tooltip": (
+                "ComfyUI's Sol block-sparse attention. Renders use it; off is dense attention.")}),
+            "sol_tau": ("FLOAT", {"default": 1.3, "min": 0.0, "max": 4.0, "step": 0.05}),
+            "sol_start_percent": ("FLOAT", {"default": 0.2, **fraction, "tooltip": "Dense before this share of the steps."}),
+            "sol_end_percent": ("FLOAT", {"default": 1.0, **fraction}),
+            "sol_min_tokens": ("INT", {"default": 12288, "min": 0, "max": 1 << 20, "step": 512}),
+            "sol_extra_tokens": ("INT", {"default": 256, "min": 0, "max": 256, "step": 64}),
+            "sol_sink_conditioning": (["exact_kv", "exact_kv_and_rows", "off"], {"default": "exact_kv_and_rows"}),
+            "feta": ("BOOLEAN", {"default": True, "tooltip": "Enhance-A-Video on the target video."}),
+            "feta_weight_per_frame": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 8.0, "step": 0.01, "tooltip": (
+                "Weight = this × the latent frames of the current window (0.5 gives T/2, 42 at T=85), so it holds at "
+                "any window length. 0 uses feta_weight instead.")}),
+            "feta_weight": ("FLOAT", {**feta["feta_strength"][1], "default": -1.0, "tooltip": (
+                "Fixed weight, used only when feta_weight_per_frame is 0. -1 is automatic (T/4).")}),
+            "feta_max_gain": ("FLOAT", {**feta["feta_max_gain"][1], "default": 1.3}),
+            "feta_first_layer": feta["feta_first_layer"],
+            "feta_last_layer": feta["feta_last_layer"],
+            "feta_start_percent": ("FLOAT", {"default": 0.0, **fraction}),
+            "feta_end_percent": ("FLOAT", {"default": 1.0, **fraction}),
+            "nag": ("BOOLEAN", {"default": True, "tooltip": (
+                "Negative prompts through NAG (H3 samples at CFG 1, so a negative acts only through it). The "
+                "negatives are typed per shot on MMH3 • Shot prompts.")}),
+            "nag_mode": nag["mode"],
+            "nag_scale": nag["nag_scale"],
+            "nag_tau": nag["nag_tau"],
+            "nag_alpha": nag["nag_alpha"],
+            "nag_sigma_end": nag["nag_sigma_end"],
+            "nag_first_block": nag["first_block"],
+            "nag_last_block": nag["last_block"],
+            "nag_video_strength": nag["video_strength"],
+            "nag_audio_strength": nag["audio_strength"],
+        }}
+
+    RETURN_TYPES = ("MODEL", "STRING")
+    RETURN_NAMES = ("model", "summary")
+    FUNCTION = "patch"
+    CATEGORY = "model_patches/guidance"
+    DESCRIPTION = (
+        "Every attention and guidance setting of an H3 render on one node: Sol sparse attention, FETA "
+        "(Enhance-A-Video) and NAG (negative prompts), each with its own switch. It replaces a chain of the Sol, FETA "
+        "and NAG nodes and applies them in one order. Negatives come from the sampling node (the MMH3 cockpit's "
+        "Shot prompts), so there is no negative socket here."
+    )
+
+    def patch(self, model, sparse_attention="sol-attn", sol_tau=1.3, sol_start_percent=0.2, sol_end_percent=1.0,
+              sol_min_tokens=12288, sol_extra_tokens=256, sol_sink_conditioning="exact_kv_and_rows", feta=True,
+              feta_weight_per_frame=0.5, feta_weight=-1.0, feta_max_gain=1.3, feta_first_layer=6, feta_last_layer=42,
+              feta_start_percent=0.0, feta_end_percent=1.0, nag=True, nag_mode="lite", nag_scale=3.0, nag_tau=2.5,
+              nag_alpha=0.15, nag_sigma_end=0.70, nag_first_block=8, nag_last_block=28, nag_video_strength=1.0,
+              nag_audio_strength=0.5):
+        _require_h3(model)
+        lines = []
+        if sparse_attention == "sol-attn":
+            model = apply_sol(model, sol_tau, sol_start_percent, sol_end_percent, sol_min_tokens, sol_extra_tokens,
+                              sol_sink_conditioning)
+            lines.append(f"Sol sparse attention: tau {sol_tau:g}, steps {sol_start_percent:g}-{sol_end_percent:g}.")
+        else:
+            lines.append("Dense attention.")
+        if feta:
+            # A per-frame weight overrides the fixed one, which only has to be non-zero to keep FETA on.
+            weight = -1.0 if feta_weight_per_frame > 0 else feta_weight
+            model = H3ForgeFETA().patch(model, weight, feta_max_gain, feta_first_layer, feta_last_layer,
+                                        feta_start_percent, feta_end_percent, feta_weight_per_frame)[0]
+            amount = (f"{feta_weight_per_frame:g} × frames" if feta_weight_per_frame > 0
+                      else "automatic" if weight < 0 else f"{weight:g}")
+            lines.append(f"FETA: weight {amount}, max gain {feta_max_gain:g}, layers {feta_first_layer}-{feta_last_layer}.")
+        if nag:
+            model = H3ForgeNAG().patch(model, None, nag_mode, nag_scale, nag_tau, nag_alpha, nag_sigma_end,
+                                       nag_first_block, nag_last_block, nag_video_strength, nag_audio_strength)[0]
+            lines.append(f"NAG ({nag_mode}): scale {nag_scale:g}, alpha {nag_alpha:g}, blocks "
+                         f"{nag_first_block}-{nag_last_block}; negatives from the shots.")
+        summary = "\n".join(lines)
+        return {"ui": {"text": [summary]}, "result": (model, summary)}
+
+
 NODE_CLASS_MAPPINGS = {
+    "H3ForgeGuidance": H3ForgeGuidance,
     "H3ForgeAttention": H3ForgeAttention,
     "H3ForgeFETA": H3ForgeFETA,
     "H3ForgeContextWindows": H3ForgeContextWindows,
@@ -1173,6 +1281,7 @@ NODE_CLASS_MAPPINGS = {
     "H3ForgeRenoiseStitch": H3ForgeRenoiseStitch,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3ForgeGuidance": "H3 Forge — Guidance (Sol, FETA, NAG)",
     "H3ForgeAttention": "H3 Forge — Sliding Attention + FETA",
     "H3ForgeFETA": "H3 Forge — Enhance-A-Video (FETA)",
     "H3ForgeContextWindows": "H3 Forge — Chained A/V Context Windows",
