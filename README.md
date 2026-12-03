@@ -87,6 +87,8 @@ Interior boundaries stagger using bounded ordered-halving phases. Multi-segment 
 
 Native Fun ControlNet composes on either side of the context node: its complete control latent is prepared once and sliced by each global video interval. Forge preserves existing block-hook dependencies and keeps base-model NAG/FETA out of the control network's attention.
 
+A sampling node that plays shots as beats of one take can give each beat its own control: `h3forge.control.shot_control(model, video, beats)` lays a take-wide control video into the Fun ControlNet patches on the model line and gives each context window's beat its own strength multiplier (0 switches it off) and step range. The MMH3 cockpit does this from per-shot control clips; the native Apply node on the line keeps the model patch, VAE, global strength and range.
+
 Absolute positions matter: a window beginning at latent 26 must retain that global frame's native cadence. Full audio visibility does not make an unlimited-memory model; reference size, audio length, and decoded output continue to consume resources.
 
 ### H3 Forge — Timeline Context Windows
