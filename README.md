@@ -267,7 +267,14 @@ On ComfyUI **0.46.4** with PyTorch **2.10.0+cu130**, native Sol with NAG and FET
 
 ## Install
 
-Extract or clone into ComfyUI's custom nodes directory:
+**Use the Concept Studio pod template.** It builds ComfyUI with the H3Forge that ships in
+[`concept-studio`](https://github.com/RationallyPrime/concept-studio) (`pod/images/Dockerfile.render`, node pack at
+`pod/render/custom_nodes/ComfyUI-H3Forge`), together with the matching ComfyUI core, flags, KJNodes and cockpit packs.
+It works better than installing this repository by hand: the versions are pinned together and it is the only copy that
+receives fixes. The manual steps below install the frozen copy in this repository and are kept for reference only.
+They do not give you the Guidance node, and the standalone nodes listed below are not in the template.
+
+Manual install of this frozen copy: extract or clone into ComfyUI's custom nodes directory:
 
 ```bash
 cd ComfyUI/custom_nodes
