@@ -1,5 +1,18 @@
 # ComfyUI-H3Forge
 
+> **Moved. This repository is no longer maintained.** H3Forge now lives in
+> [RationallyPrime/concept-studio](https://github.com/RationallyPrime/concept-studio) at
+> [`pod/render/custom_nodes/ComfyUI-H3Forge`](https://github.com/RationallyPrime/concept-studio/tree/main/pod/render/custom_nodes/ComfyUI-H3Forge),
+> imported from commit `3179e04db82924b527e4e2cbc836c63825a3f0c7` (the last commit here). Make every change there.
+> Concept Studio also ships the render image and pod template that install it
+> (`pod/images/Dockerfile.render`); that template is the supported way to run H3Forge.
+> Import notes: [`pod/render/H3FORGE-IMPORT.md`](https://github.com/RationallyPrime/concept-studio/blob/main/pod/render/H3FORGE-IMPORT.md).
+>
+> The concept-studio copy keeps the module layout, version file and Apache-2.0 licence, and registers the combined
+> Guidance node (Sol sparse attention, FETA, NAG) and the Chained A/V Context Windows node. The standalone guidance,
+> timeline-planning and RefX / per-beat RefMod nodes below were not carried over. This README is kept as a record of
+> the original design.
+
 Experimental MiniMax-H3 inference surgery for native ComfyUI:
 
 1. **H3-native sliding/radial sparse attention** using PyTorch FlexAttention.
